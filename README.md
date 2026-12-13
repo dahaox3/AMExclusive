@@ -4,6 +4,8 @@
 
 # AMExclusive
 
+**0.3.7 fixes a cause of silence after a track change or seek.** An old 24-bit hint could prevent a 16-bit track at the same sample rate from starting. AMExclusive now checks the live lossless decoder, preserves the next song while the previous one finishes and identifies the new decoder when Apple Music rebuilds playback after a seek. This release keeps ASIO, saved output choices, pause and resume behavior, and the default 96 kHz source limit.
+
 **0.3.6 remembers your output device.** The output menu restores Windows default, a specific shared or exclusive WASAPI endpoint, or your ASIO driver when Apple Music reopens. The upgrade carries over an existing ASIO selection. An unavailable WASAPI endpoint stays selected while playback temporarily uses the Windows default. Exclusive output opens when music plays.
 
 **0.3.5 fixes silence after a natural track change.** Apple Music can start the next song's hardware output while AMExclusive is still draining the previous song. The player now retains that start through the handoff, including when the two songs use different sample rates.

@@ -10,6 +10,15 @@ For a physical Windows ASIO driver, `am_exclusive_asio_tests.exe --inspect <CLSI
 
 ## Fork regression checks
 
+0.3.7 extends `playback_lifecycle` with five 44.1 kHz initializations reconstructed
+from playback logs. A cached 24-bit hint competes with four 16-bit decoders and
+one 24-bit decoder in separate runs. Each run checks the live source format and
+the first stereo samples at an in-memory endpoint. Further cases cover the
+reverse bit-depth change, a still-registered 48 kHz predecessor during a natural
+handoff and a seek with transient decoders. Ambiguous candidates, stale cookies,
+descriptor refreshes and unrelated units must not authorize a new binding.
+The tests use synthetic PCM and never start Apple Music or acquire hardware.
+
 0.3.3 reproduces a successor AudioUnit initialization prematurely retiring the
 current decoder, then verifies the production-runtime protection. Coverage
 includes early child/parent Starts, same-unit reuse, 96-to-48 kHz handoff,

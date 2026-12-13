@@ -87,6 +87,7 @@ bool AudioCoreRuntime::Start(const AudioCoreRuntimeCallbacks& callbacks) noexcep
     observedPlaybackPlaying_ = false;
     observedPlaybackItem_ = pausedPlaybackItem_ = pausedPlaybackGeneration_ = 0;
     seekFence_ = false;
+    seekRebuild_ = {};
     latestSeekEpoch_ = 0;
     seekFenceReleaseTick_ = 0;
     streamingProducerDrainPending_ = false;
@@ -94,6 +95,7 @@ bool AudioCoreRuntime::Start(const AudioCoreRuntimeCallbacks& callbacks) noexcep
     streamingEofCandidateConverter_.store(nullptr, std::memory_order_release);
     endOfStreamDrainPending_ = false;
     endOfStreamDrainConverter_ = nullptr;
+    endOfStreamDrainUnit_ = nullptr;
     directSelectionArmEpoch_.store(0, std::memory_order_release);
     directSelectionArmGeneration_.store(0, std::memory_order_release);
     transportSkipArmEpoch_.store(0, std::memory_order_release);
@@ -198,6 +200,7 @@ void AudioCoreRuntime::SetUiEnabled(bool enabled) noexcept {
     userPauseIntent_ = false;
     nativeStartedAfterUserPause_ = false;
     seekFence_ = false;
+    seekRebuild_ = {};
     streamingProducerDrainPending_ = false;
     streamingProducerDrainConverter_ = nullptr;
     streamingEofCandidateConverter_.store(nullptr, std::memory_order_release);
@@ -400,6 +403,7 @@ void AudioCoreRuntime::OnTransportSkip(std::uint64_t epoch) noexcept {
             return;
         }
     }
+    seekRebuild_ = {};
     streamingEofCandidateConverter_.store(nullptr, std::memory_order_release);
     if (directSelection) {
         // A row Play or double-click selects and starts the target item even when the old
@@ -479,6 +483,7 @@ bool AudioCoreRuntime::ManualOwningStopLocked() const noexcept {
 
 bool AudioCoreRuntime::RetireDirectSelectionLocked(bool owningStop) noexcept {
     if (!DirectSelectionPending() && !(owningStop && ManualOwningStopLocked())) return false;
+    seekRebuild_ = {};
     AdvanceEventEpochLocked();
     const auto converter = boundConverter_.load(std::memory_order_acquire);
     // Preserve only an already selected, identity-checked successor. Never
@@ -502,6 +507,12 @@ void AudioCoreRuntime::OnTransportSeekBegin(std::uint64_t epoch) noexcept {
     latestSeekEpoch_ = epoch;
     seekFence_ = true;
     seekFenceReleaseTick_ = 0;
+    seekRebuild_ = {};
+    ConverterRegistrationSnapshot outgoing{};
+    if (graphUnit_ && registry_.Snapshot(BoundConverter(), outgoing) && outgoing.bound &&
+        (outgoing.registration.encodedFormat == kAlac || outgoing.registration.encodedFormat == kQlac)) {
+        seekRebuild_ = {graphUnit_, outgoing.registration.outputFormat.sampleRate};
+    }
     // Silence the currently audible generation as soon as the user grabs the
     // scrubber. Apple may rebuild several transient graphs while the pointer
     // moves; those graphs may capture P0, but they are not allowed to own the
@@ -710,6 +721,7 @@ bool AudioCoreRuntime::BeginEndOfStreamDrainLocked(void* converter,
     if (!coordinator_.SealEndOfStream()) return false;
     endOfStreamDrainPending_ = true;
     endOfStreamDrainConverter_ = converter;
+    endOfStreamDrainUnit_ = graphUnit_;
     ConverterRegistrationSnapshot snapshot{};
     endOfStreamDrainRegistration_ = registry_.Snapshot(converter, snapshot)
         ? snapshot.registrationId : 0;
@@ -938,27 +950,82 @@ bool AudioCoreRuntime::PromotePendingPcmLocked(void* converter) noexcept {
     return good;
 }
 
+void* AudioCoreRuntime::ResolveAdvisoryDecoderLocked(void* unit, std::uint32_t sampleRate,
+                                                       std::uint32_t channels,
+                                                       std::uint32_t& sourceBitDepth,
+                                                       std::uint64_t& observationId) const noexcept {
+    // The cached cookie may outlive its decoder. Do not let TryBindGraphLocked
+    // use its depth for a generic format match if resolution fails.
+    const auto hintedDepth = sourceBitDepth;
+    sourceBitDepth = 0;
+    if (!observationId) return nullptr;
+    void* converter{};
+    if (registry_.FindCandidateAnyPrecision(sampleRate, channels, observationId,
+                                             converter, sourceBitDepth)) {
+        return converter;
+    }
+
+    // After a sealed EOF, Apple may reuse the child while the old decoder is
+    // still draining. Exclude only the registration that owns that exact tail.
+    const bool reusedChild = !graphUnit_ && !userPauseIntent_ && !DirectSelectionPending();
+    const auto& previousSource = coordinator_.SourceFormat();
+    ConverterRegistrationSnapshot predecessor{};
+    std::uint64_t ignoredRegistration{};
+    if (reusedChild && endOfStreamDrainPending_ && unit == endOfStreamDrainUnit_ &&
+        !seekFence_ && hintedDepth && previousSource.sampleRate == sampleRate &&
+        previousSource.channels == channels && previousSource.sourceValidBits != hintedDepth &&
+        registry_.Snapshot(endOfStreamDrainConverter_, predecessor) && predecessor.bound &&
+        predecessor.registrationId == endOfStreamDrainRegistration_ &&
+        predecessor.registration.mediaGeneration == coordinator_.MediaGeneration() &&
+        predecessor.registration.observationId < observationId &&
+        (predecessor.registration.encodedFormat == kAlac ||
+         predecessor.registration.encodedFormat == kQlac)) {
+        ignoredRegistration = predecessor.registrationId;
+    }
+
+    std::uint32_t liveBits{};
+    const bool uniqueLive = registry_.FindCandidateAnyPrecision(
+        sampleRate, channels, 0, converter, liveBits, true, ignoredRegistration);
+    // A seek can leave transient decoders registered. Only a fresh cookie
+    // for this same child allows narrowing the search to new registrations.
+    const bool uniqueAfterSeek = !uniqueLive && reusedChild && seekFence_ &&
+        seekRebuild_.unit == unit && seekRebuild_.sampleRate == sampleRate &&
+        seekRebuild_.lastRegistration && observationId > seekRebuild_.lastObservation &&
+        registry_.FindCandidateAnyPrecision(sampleRate, channels, 0, converter,
+                                            liveBits, true, 0, seekRebuild_.lastRegistration);
+    if ((!uniqueLive && !uniqueAfterSeek) || !liveBits) return nullptr;
+    if ((ignoredRegistration || uniqueAfterSeek) && liveBits != hintedDepth) return nullptr;
+
+    ConverterRegistrationSnapshot live{};
+    if (!registry_.Snapshot(converter, live) || live.registration.observationId <= observationId ||
+        (live.registration.encodedFormat != kAlac && live.registration.encodedFormat != kQlac)) {
+        return nullptr;
+    }
+    sourceBitDepth = liveBits;
+    observationId = live.registration.observationId;
+    return converter;
+}
+
 void AudioCoreRuntime::OnAudioUnitInitialized(void* unit, void* candidateConverter,
                                                std::uint32_t sampleRate,
                                                std::uint32_t channels,
                                                std::uint32_t sourceBitDepth,
-                                               std::uint64_t observationId) noexcept {
+                                               std::uint64_t observationId,
+                                               bool advisorySourcePrecision) noexcept {
     if (!UiEnabled() || !unit) return;
     ControlScope lock(*this);
     ExtendSeekQuietPeriodLocked();
-    if (!candidateConverter && sampleRate != 0 && channels != 0 && sourceBitDepth != 0) {
-        // AudioUnitInitialize commonly runs on a render/control thread
-        // different from the converter setup thread. Resolve the converter by
-        // the cross-thread format observation rather than assuming TLS.
-        registry_.FindCandidate(sampleRate, channels, sourceBitDepth, observationId,
-                                candidateConverter);
-    }
-    if (!candidateConverter && sampleRate != 0 && channels != 0 && sourceBitDepth == 0) {
-        // Some Apple output units expose only the LPCM tuple.  Once the
-        // decoder cookie has supplied precision, resolve the compressed P0
-        // registration by rate/channel and carry its source depth forward.
-        registry_.FindCandidateAnyPrecision(sampleRate, channels, observationId,
-                                             candidateConverter, sourceBitDepth);
+    if (!candidateConverter && sampleRate != 0 && channels != 0) {
+        if (advisorySourcePrecision) {
+            candidateConverter = ResolveAdvisoryDecoderLocked(unit, sampleRate, channels,
+                                                               sourceBitDepth, observationId);
+        } else if (sourceBitDepth != 0) {
+            registry_.FindCandidate(sampleRate, channels, sourceBitDepth, observationId,
+                                    candidateConverter);
+        } else {
+            registry_.FindCandidateAnyPrecision(sampleRate, channels, observationId,
+                                                 candidateConverter, sourceBitDepth);
+        }
     }
     // Apple initializes the hardware-output parent AudioUnit after the child
     // graph unit that owns the P0 converter (the inverse order of the parent
@@ -976,6 +1043,9 @@ void AudioCoreRuntime::OnAudioUnitInitialized(void* unit, void* candidateConvert
         graphUnit_ != unit || graphConverter_ != candidateConverter;
     if (graphIdentityChanged) (void)RetireDirectSelectionLocked();
     if (DeferGraphReplacementLocked()) {
+        // An ambiguous prefetch hint cannot replace the current track or
+        // discard an already identified successor and its staged PCM.
+        if (advisorySourcePrecision && !candidateConverter) return;
         const auto bound = boundConverter_.load(std::memory_order_acquire);
         ConverterRegistrationSnapshot snapshot{};
         if (candidateConverter && candidateConverter != bound &&
@@ -1017,6 +1087,8 @@ void AudioCoreRuntime::OnAudioUnitInitialized(void* unit, void* candidateConvert
         // will repopulate graphOutputUnit_.
         graphOutputUnit_ = nullptr;
     }
+    endOfStreamDrainUnit_ = nullptr;
+    seekRebuild_ = {};
     graphUnit_ = unit;
     graphConverter_ = candidateConverter;
     graphRate_ = sampleRate;
@@ -1147,7 +1219,7 @@ void AudioCoreRuntime::OnAudioUnitStopped(void* unit) noexcept {
     Wake();
 }
 
-void AudioCoreRuntime::OnAudioUnitUninitialized(void* unit) noexcept {
+void AudioCoreRuntime::OnAudioUnitUninitialized(void* unit, std::uint64_t lastObservation) noexcept {
     if (!UiEnabled()) return;
     ControlScope lock(*this);
     if (pendingGraphBind_.preservesCurrentGraph && pendingGraphBind_.unit == unit &&
@@ -1159,6 +1231,10 @@ void AudioCoreRuntime::OnAudioUnitUninitialized(void* unit) noexcept {
     ExtendSeekQuietPeriodLocked();
     if (graphUnit_ != unit) return;
     (void)RetireDirectSelectionLocked();
+    if (seekFence_ && seekRebuild_.unit == unit && lastObservation != 0) {
+        seekRebuild_.lastObservation = lastObservation;
+        seekRebuild_.lastRegistration = registry_.LatestRegistrationId();
+    }
     const auto successor = pendingGraphBind_;
     const bool keepSuccessor = successor.preservesCurrentGraph && successor.unit != unit;
     if (!keepSuccessor) {
@@ -2038,6 +2114,7 @@ void AudioCoreRuntime::TryActivateLocked() noexcept {
         if (seekFenceReleaseTick_ == 0 || GetTickCount64() < seekFenceReleaseTick_) return;
         seekFence_ = false;
         seekFenceReleaseTick_ = 0;
+        seekRebuild_ = {};
     }
     if (!UiEnabled() || !graphBound_ || !graphStarted_ || !nativeInitialized_ ||
         !nativeStarted_ || coordinator_.Phase() != AudioCoreGatePhase::Capturing ||
@@ -2290,6 +2367,7 @@ void AudioCoreRuntime::RetireCaptureLocked(bool keepGraph, bool keepPendingCaptu
     streamingEofCandidateConverter_.store(nullptr, std::memory_order_release);
     endOfStreamDrainPending_ = false;
     endOfStreamDrainConverter_ = nullptr;
+    endOfStreamDrainUnit_ = nullptr;
     pendingLocalSuccessor_ = nullptr;
     pendingLocalRebindConverter_.store(nullptr, std::memory_order_release);
     const bool hasCapture = graphBound_ ||

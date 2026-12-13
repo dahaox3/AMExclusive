@@ -169,10 +169,11 @@ public:
     void OnAudioUnitInitialized(void* unit, void* candidateConverter,
                                 std::uint32_t sampleRate, std::uint32_t channels,
                                 std::uint32_t sourceBitDepth,
-                                std::uint64_t observationId = 0) noexcept;
+                                std::uint64_t observationId = 0,
+                                bool advisorySourcePrecision = false) noexcept;
     void OnAudioUnitStarted(void* unit) noexcept;
     void OnAudioUnitStopped(void* unit) noexcept;
-    void OnAudioUnitUninitialized(void* unit) noexcept;
+    void OnAudioUnitUninitialized(void* unit, std::uint64_t lastObservation = 0) noexcept;
 
     void OnNativeClientInitialized(void* client, const wchar_t* endpoint,
                                    AUDCLNT_SHAREMODE shareMode, DWORD flags,
@@ -287,6 +288,9 @@ private:
         std::unique_lock<std::mutex> lock_;
     };
     void TryBindGraphLocked() noexcept;
+    void* ResolveAdvisoryDecoderLocked(void* unit, std::uint32_t sampleRate,
+                                       std::uint32_t channels, std::uint32_t& sourceBitDepth,
+                                       std::uint64_t& observationId) const noexcept;
     bool DeferGraphReplacementLocked() const noexcept;
     void TryActivateLocked() noexcept;
     void TryResumePausedSinkLocked(bool requireFreshProducer = false) noexcept;
@@ -369,6 +373,12 @@ private:
     bool seekFence_{};
     std::uint64_t latestSeekEpoch_{};
     ULONGLONG seekFenceReleaseTick_{};
+    struct SeekRebuild final {
+        void* unit{};
+        std::uint32_t sampleRate{};
+        std::uint64_t lastObservation{};
+        std::uint64_t lastRegistration{};
+    } seekRebuild_{};
     bool nativeInitialized_{};
     bool nativeStarted_{};
     bool graphBound_{};
@@ -404,6 +414,7 @@ private:
     std::uint64_t endOfStreamDrainLastTick_{};
     std::uint64_t endOfStreamDrainRegistration_{};
     void* endOfStreamDrainConverter_{};
+    void* endOfStreamDrainUnit_{};
     std::atomic<std::uint64_t> directSelectionArmEpoch_{};
     std::atomic<std::uint64_t> directSelectionArmGeneration_{};
     std::atomic<std::uint64_t> transportSkipArmEpoch_{};

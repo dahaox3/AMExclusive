@@ -46,13 +46,15 @@ private:
 };
 
 struct AudioCoreRuntimeRegression {
-    static void Register(AudioCoreRuntime& r, void* converter, unsigned rate = 96000) {
+    static void Register(AudioCoreRuntime& r, void* converter, unsigned rate = 96000,
+                         std::uint16_t bits = 24, std::uint64_t observation = 1,
+                         std::uint32_t encodedFormat = 0x616c6163) {
         ConverterRegistration item{};
         item.converter = converter;
-        item.outputFormat = {rate, 2, 24, 24, PcmEncoding::SignedInteger, true, 24};
-        item.sourceBitDepth = 24;
-        item.encodedFormat = 0x616c6163;
-        item.observationId = 1;
+        item.outputFormat = {rate, 2, bits, bits, PcmEncoding::SignedInteger, true, bits};
+        item.sourceBitDepth = bits;
+        item.encodedFormat = encodedFormat;
+        item.observationId = observation;
         item.mediaGeneration = 1;
         Check(r.registry_.Register(item), "register decoder");
     }
@@ -80,6 +82,173 @@ struct AudioCoreRuntimeRegression {
                                       8, 1, 8, 2, 32, rate};
         const ApplePcmBufferView buffer{2, sizeof(samples), samples};
         Check(r.OnPcmOutput(converter, format, {1, &buffer}, 2), "capture known PCM frames");
+    }
+    static void VerifyFirstSamples(AudioCoreRuntime& r, CaptureEndpoint& output,
+                                   unsigned rate, unsigned bits) {
+        auto& c = r.coordinator_;
+        c.sink_.store(&output);
+        r.callbacks_.prepareNativeHandoff = [](void*, void*) noexcept { return S_OK; };
+        r.callbacks_.nativeHandoffPreservesScheduling = true;
+        std::array<float, kMaxBlockSamples> pcm{};
+        for (unsigned n = 0; n < 3; ++n)
+            Check(c.PushP0Interleaved(2 + n * kMaxBlockFrames, pcm.data(), kMaxBlockFrames, false, false),
+                  "prebuffer following the two known frames");
+        r.TryActivateLocked();
+        Check(c.Phase() == AudioCoreGatePhase::Active && output.Format().sampleRate == rate &&
+              output.Format().sourceValidBits == bits &&
+              output.stereo == std::array<std::int32_t, 4>{0x20000000, -0x20000000, 0x40000000, -0x40000000},
+              "endpoint receives the correct source format and first stereo samples");
+    }
+    static void CrossThreadPrecision() {
+        const auto decoder = reinterpret_cast<void*>(0x4100);
+        const auto other = reinterpret_cast<void*>(0x4200);
+        const auto child = reinterpret_cast<void*>(0x2000);
+        const auto parent = reinterpret_cast<void*>(0x4300);
+        const auto client = reinterpret_cast<void*>(0x4400);
+        // Five 44.1 kHz initializations shared the same stale 24-bit hint.
+        // Apple supplied precision before registering the live ALAC decoder.
+        for (unsigned observation : {60u, 64u, 68u, 72u, 76u}) {
+            CaptureEndpoint output;
+            AudioCoreRuntime r;
+            r.uiEnabled_.store(true);
+            const unsigned bits = observation == 64 ? 24u : 16u;
+            const ApplePcmFormatView alac{0x616c6163, 1, 0, 4096, 0, 2, 0, 44100};
+            const ApplePcmFormatView pcm{kAppleLinearPcm, 0x29, 4, 1, 4, 2, 32, 44100};
+            r.OnAudioUnitInitialized(parent, nullptr, 44100, 2, 0, observation - 2);
+            r.OnConverterSourcePrecision(decoder, bits, 44100, 2);
+            r.OnConverterCreated(decoder, alac, pcm, observation, true);
+            r.OnAudioUnitInitialized(child, nullptr, 44100, 2, 24, 52, true);
+            r.OnAudioUnitStarted(parent);
+            r.OnNativeClientStarted(client, S_OK);
+            Check(r.BoundConverter() == decoder && r.graphObservationId_ == observation,
+                  "live ALAC observation replaces a stale cross-thread cookie");
+            Pcm(r, decoder, 44100);
+            VerifyFirstSamples(r, output, 44100, bits);
+        }
+        {
+            AudioCoreRuntime r;
+            r.uiEnabled_.store(true);
+            Register(r, decoder, 48000, 24, 12, 0x716c6163); // QLAC
+            r.OnAudioUnitInitialized(child, nullptr, 48000, 2, 16, 7, true);
+            Check(r.BoundConverter() == decoder && r.graphSourceBits_ == 24,
+                  "old 16-bit evidence cannot lower current QLAC precision");
+        }
+        for (auto format : {0x616c6163u, kAppleLinearPcm, 0x71616163u}) {
+            AudioCoreRuntime r;
+            r.uiEnabled_.store(true);
+            Register(r, decoder, 48000, 24, 12);
+            Register(r, other, 48000, 24, 14, format);
+            r.OnAudioUnitInitialized(child, nullptr, 48000, 2, 24, 7, true);
+            Check(!r.BoundConverter(), "multiple live sources prevent a rate-only guess");
+            r.OnAudioUnitInitialized(child, nullptr, 48000, 2, 16, 12, true);
+            Check(r.BoundConverter() == decoder && r.graphSourceBits_ == 24,
+                  "an exact live observation wins even when other sources match");
+        }
+        {
+            AudioCoreRuntime r;
+            Register(r, decoder, 48000); Bind(r, decoder, 48000);
+            r.OnAudioUnitStarted(child);
+            Register(r, other, 48000, 16, 12);
+            r.OnAudioUnitInitialized(parent, other, 48000, 2, 16, 12);
+            Pcm(r, other, 48000);
+            r.OnAudioUnitInitialized(parent, nullptr, 48000, 2, 24, 7, true);
+            Check(r.BoundConverter() == decoder && r.pendingGraphBind_.converter == other,
+                  "ambiguous prefetch hint preserves both known decoder identities");
+            Drain(r, decoder);
+            r.FinalizeEndOfStreamDrainLocked();
+            Check(r.BoundConverter() == other && r.coordinator_.BufferedFrames() == 2,
+                  "ambiguous prefetch hint preserves the successor's PCM");
+        }
+    }
+    static void SameRateHandoffWithLivePredecessor() {
+        const auto old = reinterpret_cast<void*>(0x4100);
+        const auto next = reinterpret_cast<void*>(0x4200);
+        const auto parent = reinterpret_cast<void*>(0x4300);
+        const auto client = reinterpret_cast<void*>(0x4400);
+        const auto otherChild = reinterpret_cast<void*>(0x4500);
+        enum class Case { Reuse, DifferentChild, WrongDepth, Paused };
+        for (auto test : {Case::Reuse, Case::DifferentChild, Case::WrongDepth, Case::Paused}) {
+            CaptureEndpoint output;
+            AudioCoreRuntime r;
+            auto& c = r.coordinator_;
+            Register(r, old, 48000); Bind(r, old, 48000);
+            const auto child = r.graphUnit_;
+            r.OnAudioUnitStarted(parent);
+            r.OnNativeClientStarted(client, S_OK);
+            Pcm(r, old, 48000);
+            Check(c.gate_.MarkPrebuffered(c.token_) && c.outputGate_.CommitCutover(c.token_),
+                  "24-bit predecessor is active");
+            Check(r.OnStreamingProducerEndOfStream(old), "predecessor reached streaming EOF");
+            r.OnNativeClientStopped(client, S_OK);
+            r.OnAudioUnitStopped(parent);
+            r.OnAudioUnitUninitialized(child);
+            Check(r.endOfStreamDrainPending_ && r.IsConverterBound(old),
+                  "old decoder remains bound during the sealed drain");
+            if (test == Case::Paused) r.OnTransportPlaybackState(1, false, 42);
+            Register(r, next, 48000, test == Case::WrongDepth ? 24 : 16, 12);
+            r.OnAudioUnitInitialized(test == Case::DifferentChild ? otherChild : child,
+                                     nullptr, 48000, 2, 16, 7, true);
+            if (test != Case::Reuse) {
+                Check(r.BoundConverter() == old && !r.pendingGraphBind_.converter,
+                      "drain exception requires the same child, matching depth and no pause");
+                continue;
+            }
+            Check(r.BoundConverter() == old && r.pendingGraphBind_.converter == next,
+                  "only the draining registration is excluded from the successor search");
+            Pcm(r, next, 48000);
+            r.OnAudioUnitStarted(parent);
+            r.OnNativeClientStarted(client, S_OK);
+            r.endOfStreamDrainRemainingMs_ = 0;
+            r.FinalizeEndOfStreamDrainLocked();
+            Check(r.BoundConverter() == next && r.graphStarted_ && r.graphObservationId_ == 12,
+                  "16-bit successor and parent-only Start survive the 24-bit drain");
+            VerifyFirstSamples(r, output, 48000, 16);
+        }
+    }
+    static void SeekWithTransientDecoders() {
+        const auto old = reinterpret_cast<void*>(0x4100);
+        const auto next = reinterpret_cast<void*>(0x4200);
+        const auto parent = reinterpret_cast<void*>(0x4300);
+        const auto client = reinterpret_cast<void*>(0x4400);
+        const auto other = reinterpret_cast<void*>(0x4500);
+        enum class Case { Reuse, OldCookie, OldRegistration, DifferentUnit, Ambiguous, FailedTeardown, Skip };
+        for (auto test : {Case::Reuse, Case::OldCookie, Case::OldRegistration, Case::DifferentUnit,
+                          Case::Ambiguous, Case::FailedTeardown, Case::Skip}) {
+            CaptureEndpoint output;
+            AudioCoreRuntime r;
+            Register(r, old, 48000); Bind(r, old, 48000);
+            const auto child = r.graphUnit_;
+            r.OnAudioUnitStarted(parent);
+            r.OnTransportSeekBegin(13);
+            if (test == Case::OldRegistration) Register(r, next, 48000, 24, 3);
+            r.OnAudioUnitUninitialized(child, test == Case::FailedTeardown ? 0 : 4);
+            if (test == Case::Skip) r.OnTransportSkip();
+            if (test == Case::OldRegistration) {
+                ConverterRegistrationSnapshot snapshot{};
+                Check(r.registry_.Snapshot(next, snapshot), "transient registration exists");
+                snapshot.registration.observationId = 12;
+                Check(r.registry_.Register(snapshot.registration, true), "refresh without a new lifetime");
+            } else {
+                Register(r, next, 48000, 24, 12);
+            }
+            if (test == Case::Ambiguous) Register(r, other, 48000, 24, 14);
+            r.OnAudioUnitInitialized(test == Case::DifferentUnit ? other : child,
+                                     nullptr, 48000, 2, 24, test == Case::OldCookie ? 4 : 7, true);
+            if (test != Case::Reuse) {
+                Check(!r.BoundConverter(), "seek must prove a unique new registration on the same unit");
+                continue;
+            }
+            r.OnAudioUnitStarted(parent);
+            r.OnNativeClientStarted(client, S_OK);
+            Check(r.BoundConverter() == next && r.seekFence_ && !r.seekFenceReleaseTick_,
+                  "only the new decoder captures while the scrubber is held");
+            r.OnTransportSeekCommit(13);
+            Check(r.BoundConverter() == next && r.graphObservationId_ == 12 &&
+                  r.seekFence_ && r.seekFenceReleaseTick_, "seek commit retains the new decoder");
+            Pcm(r, next, 48000);
+            r.seekFenceReleaseTick_ = 1; // deterministically expire the quiet period
+            VerifyFirstSamples(r, output, 48000, 24);
+        }
     }
     static void NaturalHandoffAfterTeardown() {
         // 96 kHz -> 48 kHz, as observed on Apple Music 1.7. The old child is
@@ -135,18 +304,8 @@ struct AudioCoreRuntimeRegression {
                 }
                 Check(r.BoundConverter() == next && r.graphStarted_ && r.graphOutputUnit_ == nextParent,
                       "parent-only Start survives old child teardown and drain");
-                c.sink_.store(&output);
-                r.callbacks_.prepareNativeHandoff = [](void*, void*) noexcept { return S_OK; };
-                r.callbacks_.nativeHandoffPreservesScheduling = true;
-                std::array<float, kMaxBlockSamples> pcm{};
-                for (unsigned n = 0; n < 3; ++n)
-                    Check(c.PushP0Interleaved(2 + n * kMaxBlockFrames, pcm.data(), kMaxBlockFrames, false, false),
-                          "real prebuffer for the successor");
-                r.TryActivateLocked();
+                VerifyFirstSamples(r, output, 48000, 24);
                 Check(output.endpoint == savedEndpoint, "first open uses the saved WASAPI endpoint");
-                Check(c.Phase() == AudioCoreGatePhase::Active && output.Format().sampleRate == 48000 &&
-                      output.stereo == std::array<std::int32_t, 4>{0x20000000, -0x20000000, 0x40000000, -0x40000000},
-                      "48 kHz endpoint starts and receives the original successor stereo samples");
             }
         }
     }
@@ -458,6 +617,9 @@ struct AudioCoreRuntimeRegression {
     }
 
     static void Run() {
+        CrossThreadPrecision();
+        SameRateHandoffWithLivePredecessor();
+        SeekWithTransientDecoders();
         NaturalHandoffAfterTeardown();
         ManualAndDisposeCases();
         PredecodeCases();
