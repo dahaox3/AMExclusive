@@ -896,20 +896,26 @@ DWORD WINAPI NativeAudioClientProxy::PumpThreadThunk(void* context) noexcept {
     const HANDLE timer = self->pumpTimer_;
 
     const HANDLE waitHandles[] = {stop, timer};
+    PumpDeadline deadline;
+    LARGE_INTEGER frequency{};
+    QueryPerformanceFrequency(&frequency);
+    std::int64_t advanced{};
     for (;;) {
         const auto requestedMs = self->callbacks_.pumpPeriodMs
-            ? self->callbacks_.pumpPeriodMs(self->callbacks_.context)
+            ? self->callbacks_.pumpPeriodMs(self->callbacks_.context, self, advanced)
             : 10u;
-        const auto periodMs = std::clamp<std::uint32_t>(requestedMs, 8u, 12u);
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
         LARGE_INTEGER dueTime{};
-        dueTime.QuadPart = -static_cast<LONGLONG>(periodMs) * 10'000;
+        dueTime.QuadPart = -deadline.Wait100ns(
+            PlaybackPacer::Time(now.QuadPart, static_cast<std::uint32_t>(frequency.QuadPart)), requestedMs);
         if (!SetWaitableTimer(timer, &dueTime, 0, nullptr, nullptr, FALSE)) break;
 
         const DWORD waitResult = WaitForMultipleObjects(
             ARRAYSIZE(waitHandles), waitHandles, FALSE, INFINITE);
         if (waitResult == WAIT_OBJECT_0) break;
         if (waitResult != WAIT_OBJECT_0 + 1) break;
-        self->softwareBuffer_->Tick();
+        advanced = self->softwareBuffer_->Tick();
         const auto eventHandle = self->pumpEvent_.load(std::memory_order_acquire);
         if (eventHandle) SetEvent(eventHandle);
     }

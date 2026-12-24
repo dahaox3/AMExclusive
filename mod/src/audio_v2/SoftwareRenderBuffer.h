@@ -1,5 +1,7 @@
 #pragma once
 
+#include "PlaybackPacer.h"
+
 #include <audioclient.h>
 #include <algorithm>
 #include <cstdint>
@@ -63,9 +65,9 @@ public:
         return S_OK;
     }
 
-    void Tick() noexcept {
+    std::int64_t Tick() noexcept {
         std::lock_guard lock(mutex_);
-        if (!running_) return;
+        if (!running_) return 0;
         // Carry the fractional frame (e.g. 11025 Hz) instead of rounding up
         // every tick. Delayed/coalesced wakes never fabricate extra packets.
         const auto numerator = static_cast<std::uint64_t>(rate_) + remainder_;
@@ -73,7 +75,9 @@ public:
         remainder_ = static_cast<UINT32>(numerator % 100u);
         const auto consumed = std::min(padding_, quantum);
         padding_ -= consumed;
+        const auto before = PlaybackPacer::Time(position_, rate_);
         position_ += consumed;
+        return PlaybackPacer::Time(position_, rate_) - before;
     }
 
     UINT32 Padding() const noexcept {

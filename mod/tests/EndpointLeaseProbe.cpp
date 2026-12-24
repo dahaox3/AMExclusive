@@ -1,6 +1,7 @@
 // Explicit silence-only hardware regression. Never run by unattended CTest.
 #include "audio_v2/AudioCoreCoordinator.h"
 #include "SharedClockCheck.h"
+#include "SharedRenderRecovery.h"
 #include <functiondiscoverykeys_devpkey.h>
 #include <wrl/client.h>
 #include <cstdio>
@@ -196,14 +197,20 @@ int wmain(int argc,wchar_t**argv) {
     }
     enumerator->Release();
     try {
-      if (argc == 3 && !wcscmp(argv[1], L"--check-shared")) {
+      if (argc == 3 && !wcscmp(argv[1], L"--check-handoff")) {
+          const std::atomic<std::uint64_t> generation{1};
+          using namespace ammod::handoff;
+          const auto outcome = Run(std::wstring(L"asio:") + argv[2], Ticket{generation,1},
+              [](const std::wstring& line) { std::wprintf(L"%s\n", line.c_str()); });
+          Require(outcome == Outcome::Healthy || outcome == Outcome::Recovered, "ASIO shared handoff");
+      } else if (argc == 3 && !wcscmp(argv[1], L"--check-shared")) {
           CheckShared(argv[2]);
       } else if (argc == 5 && !wcscmp(argv[1], L"--asio-cycle")) {
           CheckAsio(argv[2], argv + 3, 1, argv[4]);
       } else if (argc >= 4 && !wcscmp(argv[1], L"--asio-pause-exit")) {
           CheckAsio(argv[2], argv + 3, argc - 3, nullptr);
       } else if (argc != 3 || wcscmp(argv[1], L"--run-on-endpoint") != 0) {
-          std::puts("Use --list-devices, --check-shared ID, --asio-cycle CLSID Hz ID, "
+          std::puts("Use --list-devices, --check-shared ID, --check-handoff CLSID, --asio-cycle CLSID Hz ID, "
                     "--asio-pause-exit CLSID Hz [Hz ...] or --run-on-endpoint ID. Use an idle device.");
           CoUninitialize(); return 2;
       } else for(const auto sampleRate : {48000u,44100u,96000u}) {

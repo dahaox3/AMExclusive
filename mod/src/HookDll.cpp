@@ -1948,6 +1948,9 @@ void AudioCoreRuntimeEventCallback(void*, const ammod::audio_v2::AudioCoreRuntim
             L" underruns=" + std::to_wstring(sink.underruns) +
             L" getFailures=" + std::to_wstring(sink.getBufferFailures) +
             L" releaseFailures=" + std::to_wstring(sink.releaseBufferFailures) +
+            L" nativeElapsedUs=" + std::to_wstring(snapshot.nativeElapsed100ns / 10) +
+            L" outputLeadUs=" + std::to_wstring(snapshot.outputLead100ns / 10) +
+            L" pumpMs=" + std::to_wstring(snapshot.pumpPeriodMs) +
             L" result=" + HResultText(result) +
             L" rawFillCalls=" + std::to_wstring(fill.rawFillCalls) +
             L" fillSuccessWithData=" + std::to_wstring(fill.fillSuccessWithData) +
@@ -3204,6 +3207,11 @@ void V2OnAsioRelease(void*, const ammod::audio_v2::AsioReleaseReport& report) no
         L" stop=" + code(report.stop) + L" stopMs=" + std::to_wstring(report.stopMs) +
         L" disposeBuffers=" + code(report.disposeBuffers) + L" disposeMs=" + std::to_wstring(report.disposeMs) +
         L" releaseRefs=" + code(report.references) + L" releaseMs=" + std::to_wstring(report.releaseMs));
+    // This is the control thread after the driver thread has exited. Never
+    // open a Windows render stream on the ASIO callback or inside the Agent.
+    if (report.stop && report.disposeBuffers && !ammod::ProcessExiting())
+        SendAgentEvent(ammod::ipc::MessageType::AsioReleased,
+                       ammod::ipc::RuntimeState::WaitingForStream, false, {}, nullptr, report.result);
 }
 
 void V2OnNativeInitialize(void* context, void* client, const wchar_t* endpoint,
@@ -3303,9 +3311,9 @@ void V2OnNativeService(void*, void* client, REFIID serviceIid, HRESULT result) n
         L" qpc=" + std::to_wstring(CurrentQpc()));
 }
 
-std::uint32_t V2NativePumpPeriodMs(void* context) noexcept {
+std::uint32_t V2NativePumpPeriodMs(void* context, void* client, std::int64_t advanced) noexcept {
     auto* runtime = static_cast<ammod::audio_v2::AudioCoreRuntime*>(context);
-    return runtime ? runtime->NativePumpPeriodMs() : 10u;
+    return runtime ? runtime->NativePumpPeriodMs(client, advanced) : 10u;
 }
 
 bool V2ShouldSuppress(void* context, void* client) noexcept {

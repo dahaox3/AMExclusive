@@ -6,7 +6,39 @@
 
 For a physical Windows ASIO driver, `am_exclusive_asio_tests.exe --inspect <CLSID>` reports its current clock and timing. With the device idle, `am_exclusive_asio_tests.exe --silence <CLSID> <sample-rate>` opens, submits silence, drains, releases and reacquires it twice. This can change the hardware clock. Record the initial rate and restore it after the test.
 
+## Playback and lyric timing
+
+`playback_clock` runs the software render buffer, wake deadlines and phase
+feedback with simulated device callbacks. It exercises 44.1 through 192 kHz,
+short and full startup queues, an interrupted wake, drift in both directions,
+fractional quanta, reset and pause. The driver receives PCM from the existing
+source path. Feedback only changes when the software client is woken.
+
+For live checks, compare consecutive `audio core v2 telemetry` lines from
+one active output before any pause, seek or reopen. `nativeElapsedUs` counts
+consumed software frames since opening. `outputLeadUs` is output time minus
+that elapsed time, after ASIO output latency or the estimated WASAPI buffer.
+`pumpMs` is the requested 9, 10 or 11 ms wake interval. Do not treat a
+paused record or a Windows integer media timestamp as a lyric cue. Check
+for dropped frames, waits, underruns and conversion flags separately.
+
 ## ASIO to Windows shared audio
+
+In 0.3.10 the companion coalesces release notifications and waits briefly
+for immediate reopens. Only a previously active ASIO route with a unique
+registered name and matching Windows render interface is eligible.
+Look for `ASIO handoff` in `am-exclusive-broker.log`. A healthy shared clock
+also needs successful buffer refills. Two separate streams with no progress
+for about 400 ms each can trigger one short silent exclusive stream at the
+stereo mix rate. The companion reports `recovered` only after another shared
+stream advances. A busy device, ambiguous identity or unavailable clock
+does not qualify for that recovery. A player that receives
+[`AUDCLNT_E_DEVICE_INVALIDATED`](https://learn.microsoft.com/en-us/windows/win32/coreaudio/recovering-from-an-invalid-device-error)
+must reopen its own stream. AMExclusive cannot replace another app's client.
+
+`shared_handoff` supplies synthetic traces for a transient stall, frozen
+clocks, invalid readings, rate changes, cancellation, failed recovery and
+recovery followed by successful verification. It never opens a real device.
 
 0.3.9 adds release failures to `asio_output` and `playback_lifecycle`.
 The tests cover failed stop and buffer disposal, a missing drain callback,
@@ -40,10 +72,13 @@ $probe = '.\mod\build\Release\am_exclusive_endpoint_lease_probe.exe'
 & $probe --asio-cycle $driver $initialRate $endpoint
 & $probe --check-shared $endpoint
 & $probe --asio-pause-exit $driver $otherRate $initialRate $initialRate
+& $probe --check-handoff $driver
 & $probe --check-shared $endpoint
 ```
 
-Check each exit code. `--asio-cycle` pauses, tests shared audio, resumes from
+Check each exit code. `--check-handoff` runs the companion's live detection
+and conditional silent recovery on a uniquely matched device. Run it only
+after releasing ASIO. `--asio-cycle` pauses, tests shared audio, resumes from
 the retained queue and shuts down during playback. `--asio-pause-exit` rebuilds
 the listed streams in order, pauses the last one and exits. Each subsequent
 `--check-shared` starts a new process on that exact endpoint. It keeps refilling a

@@ -18,6 +18,8 @@
 !/mod/tests/SourceSelectionProbe.cpp
 !/mod/tests/EndpointLeaseProbe.cpp
 !/mod/tests/SharedClockCheck.h
+!/mod/tests/SharedHandoffTests.cpp
+!/mod/tests/PlaybackPacerTests.cpp
 /mod/src/Controller.cpp
 /mod/src/PcmProbeDll.cpp
 /mod/src/audio_v2/FinalPcmDump.cpp

@@ -4,6 +4,10 @@
 
 # AMExclusive
 
+**0.3.10 keeps the playback clock aligned with audio.** Large decoder bursts at the start of a track could leave the player clock behind the music. AMExclusive now compares consumed software frames with output progress, accounts for ASIO latency and keeps timer delays from accumulating. Clock correction leaves PCM values, source selection and the device sample rate alone. Apple Music's lyric timestamps and Windows media updates can still vary.
+
+**Windows audio after ASIO.** After release, the companion checks the uniquely matching Windows output with silence. If two separate shared streams both have a frozen clock and consume no buffers, it tries one brief silent WASAPI exclusive stream at the existing stereo mix rate and checks again. It skips ambiguous devices and cancels pending checks when playback resumes. See [diagnostics and hardware tests](mod/tests/README.md#asio-to-windows-shared-audio). Upgrades retain output and conversion preferences.
+
 **0.3.9 checks ASIO shutdown on pause and exit.** AMExclusive records drain, driver stop and buffer disposal results in `am-exclusive.log`. A failed release now shows a warning on pause and keeps the queued music for resume. If the driver takes more than two seconds to return, the log identifies the pending operation. An [optional, silence-only check](mod/tests/README.md#asio-to-windows-shared-audio) measures Windows shared playback after ASIO exits. It runs separately from the player and never resets the device. Upgrades keep the saved output device, mode, conversion setting and source rate limit.
 
 **0.3.8 restores player status and lossless source selection on Apple Music 1.7.3.** It also fixes a first-play failure where the timeline advanced in silence until you switched tracks. AMExclusive now remembers the output start while it waits for the matching lossless decoder. The update keeps your saved output mode and device, ASIO and WASAPI support, pause and resume behavior, and the 48 / 96 / 192 kHz source limits.

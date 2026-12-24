@@ -74,9 +74,16 @@ function Stop-AppleMusicRuntime {
             Where-Object { $_.SessionId -eq $sessionId })
         $processes | Stop-Process -Force
         $processes | Wait-Process -Timeout 5 -ErrorAction Stop
-        if (Get-Process $name -ErrorAction SilentlyContinue |
-                Where-Object { $_.SessionId -eq $sessionId }) {
-            throw (Get-InstallerText "运行进程未停止：$name" "Runtime did not stop: $name")
+        # A terminated packaged process can still appear in the first new
+        # snapshot. Wait for that entry to disappear, without killing a
+        # replacement someone launched during the install.
+        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        while (Get-Process $name -ErrorAction SilentlyContinue |
+               Where-Object { $_.SessionId -eq $sessionId }) {
+            if ($deadline.ElapsedMilliseconds -ge 3000) {
+                throw (Get-InstallerText "运行进程未停止：$name" "Runtime did not stop: $name")
+            }
+            Start-Sleep -Milliseconds 100
         }
     }
 }

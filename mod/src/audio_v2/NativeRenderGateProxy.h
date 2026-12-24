@@ -54,7 +54,7 @@ struct NativeAudioCallbacks final {
                      HRESULT result) noexcept{};
     void (*onService)(void* context, void* client, REFIID serviceIid,
                       HRESULT result) noexcept{};
-    std::uint32_t (*pumpPeriodMs)(void* context) noexcept{};
+    std::uint32_t (*pumpPeriodMs)(void* context, void* client, std::int64_t advanced100ns) noexcept{};
 };
 
 class NativeRenderGateProxy;

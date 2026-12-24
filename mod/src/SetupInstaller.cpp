@@ -608,6 +608,9 @@ void PrintCapturedFailure(const std::string& output) {
 }
 
 void WaitForAnyKey() {
+    DWORD mode{};
+    if (!GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode) ||
+        !GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &mode)) return;
     std::wcout << L"\n\n" << Localized(L"按任意键退出...", L"Press any key to exit...") << std::flush;
     _getwch();
     std::wcout << L"\n";

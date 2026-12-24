@@ -114,6 +114,8 @@ struct AudioCoreRuntimeEventSnapshot final {
     PcmFormat outputFormat{}, sourceFormat{};
     bool resampled{}, reducingBitDepth{}, sourceMappingExact{}, converting{}, asio{};
     AudioCoreRuntimeStats stats{};
+    std::int64_t nativeElapsed100ns{}, outputLead100ns{};
+    std::uint32_t pumpPeriodMs{10};
 };
 
 // Production bridge for the v2 core. Hook entry points call the converter and
@@ -241,10 +243,9 @@ public:
     // stopped safely.
     bool IsNativeP0CutoverActive(void* converter) const noexcept;
 
-    // Lock-free feedback for the software native-render pump. The worker
-    // publishes queue depth; the pump only reads atomics and never touches the
-    // coordinator/SPSC lifetime directly.
-    std::uint32_t NativePumpPeriodMs() const noexcept;
+    // Only the current client's consumed duration contributes to the clock.
+    // The pump never touches the sink, the queue or the control lock.
+    std::uint32_t NativePumpPeriodMs(void* client, std::int64_t advanced100ns) noexcept;
 
     AudioCoreRuntimeStats Stats() const noexcept;
     const AudioCoreCoordinator& Coordinator() const noexcept { return coordinator_; }
@@ -252,6 +253,8 @@ public:
 private:
     static DWORD WINAPI WorkerThunk(void* context) noexcept;
     DWORD WorkerMain() noexcept;
+    void UpdatePacerLocked() noexcept;
+    std::int64_t OutputLeadLocked(const WasapiSinkStats&, std::int64_t elapsed) const noexcept;
 
     void Wake() const noexcept;
     void WakeIfEventsPending() const noexcept;
@@ -475,8 +478,8 @@ private:
     std::atomic<std::uint64_t> acceptedFrames_{};
     std::atomic<std::int32_t> lastFillResult_{};
     std::atomic<std::uint32_t> lastProducedPackets_{};
-    std::atomic<std::uint32_t> nativePumpSampleRate_{};
-    std::atomic<std::uint64_t> nativePumpBufferedFrames_{};
+    std::atomic<std::int64_t> nativeElapsed100ns_{};
+    std::atomic<std::uint32_t> pumpPeriodMs_{10};
 };
 
 } // namespace ammod::audio_v2

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(AMExclusive VERSION 0.3.9 LANGUAGES CXX RC)
+project(AMExclusive VERSION 0.3.10 LANGUAGES CXX RC)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "AMExclusive supports Windows x64 only")
@@ -81,10 +81,11 @@ add_executable(am_exclusive_media_control src/MediaSessionControl.cpp)
 target_compile_definitions(am_exclusive_media_control PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(am_exclusive_media_control PRIVATE ole32 runtimeobject windowsapp)
 
-add_executable(am_exclusive_broker src/Broker.cpp src/IpcTransport.cpp)
+add_executable(am_exclusive_broker src/Broker.cpp src/IpcTransport.cpp
+  src/SharedRenderRecovery.cpp src/output_device/AsioDevices.cpp)
 target_include_directories(am_exclusive_broker PRIVATE src)
 target_compile_definitions(am_exclusive_broker PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(am_exclusive_broker PRIVATE advapi32 ole32 comctl32)
+target_link_libraries(am_exclusive_broker PRIVATE advapi32 ole32 comctl32 uuid propsys)
 set_target_properties(am_exclusive_broker PROPERTIES OUTPUT_NAME "am-exclusive-broker")
 add_custom_command(TARGET am_exclusive_broker POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -212,6 +213,14 @@ if(BUILD_TESTING)
   target_compile_definitions(am_exclusive_lifecycle_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_link_libraries(am_exclusive_lifecycle_tests PRIVATE ole32 uuid avrt advapi32)
   add_test(NAME playback_lifecycle COMMAND am_exclusive_lifecycle_tests)
+  add_executable(am_exclusive_pacer_tests tests/PlaybackPacerTests.cpp)
+  target_include_directories(am_exclusive_pacer_tests PRIVATE src)
+  target_compile_definitions(am_exclusive_pacer_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+  add_test(NAME playback_clock COMMAND am_exclusive_pacer_tests)
+  add_executable(am_exclusive_handoff_tests tests/SharedHandoffTests.cpp)
+  target_include_directories(am_exclusive_handoff_tests PRIVATE src)
+  target_compile_definitions(am_exclusive_handoff_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+  add_test(NAME shared_handoff COMMAND am_exclusive_handoff_tests)
   add_executable(am_exclusive_regression_tests tests/RegressionTests.cpp)
   target_include_directories(am_exclusive_regression_tests PRIVATE src)
   add_test(NAME regressions COMMAND am_exclusive_regression_tests)
@@ -228,6 +237,7 @@ if(BUILD_TESTING)
   target_compile_definitions(am_exclusive_source_selection_probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_link_libraries(am_exclusive_source_selection_probe PRIVATE minhook)
   add_executable(am_exclusive_endpoint_lease_probe EXCLUDE_FROM_ALL
+    src/SharedRenderRecovery.cpp
     tests/EndpointLeaseProbe.cpp src/audio_v2/AudioCoreCoordinator.cpp
     src/audio_v2/AsioExclusiveSink.cpp src/output_device/AsioDevices.cpp
     src/audio_v2/ResampledPcmSource.cpp src/audio_v2/WasapiExclusiveSink.cpp)

@@ -1,4 +1,5 @@
 #include "AudioCoreRuntime.h"
+#include "PlaybackPacer.h"
 #include "../output_device/AsioDevices.h"
 #include "../AudioErrors.h"
 #include "../AudioFormatPolicy.h"
@@ -74,8 +75,8 @@ bool AudioCoreRuntime::Start(const AudioCoreRuntimeCallbacks& callbacks) noexcep
     acceptedFrames_.store(0, std::memory_order_release);
     lastFillResult_.store(0, std::memory_order_release);
     lastProducedPackets_.store(0, std::memory_order_release);
-    nativePumpSampleRate_.store(0, std::memory_order_release);
-    nativePumpBufferedFrames_.store(0, std::memory_order_release);
+    nativeElapsed100ns_.store(0, std::memory_order_release);
+    pumpPeriodMs_.store(10, std::memory_order_release);
     userPauseIntent_ = false;
     selectionAwaitingStart_ = false;
     resumePrebufferPending_ = false;
@@ -1767,9 +1768,7 @@ DWORD AudioCoreRuntime::WorkerMain() noexcept {
             }
             if (resumePrebufferPending_) TryResumePausedSinkLocked();
             TryActivateLocked();
-            nativePumpBufferedFrames_.store(
-                graphBound_ ? static_cast<std::uint64_t>(coordinator_.BufferedFrames()) : 0,
-                std::memory_order_release);
+            UpdatePacerLocked();
             if (coordinator_.Phase() == AudioCoreGatePhase::Active) {
                 const auto now = GetTickCount64();
                 if (nextTelemetryTick_ == 0 || now >= nextTelemetryTick_) {
@@ -1842,8 +1841,14 @@ void AudioCoreRuntime::Emit(AudioCoreRuntimeEvent event, HRESULT result) noexcep
     snapshot.sourceMappingExact = coordinator_.IsSourceMappingExact();
     snapshot.converting = coordinator_.IsConverting();
     snapshot.asio = coordinator_.UsesAsio();
-    if (event == AudioCoreRuntimeEvent::Telemetry) snapshot.stats = Stats();
-    else if (event == AudioCoreRuntimeEvent::Faulted ||
+    if (event == AudioCoreRuntimeEvent::Telemetry) {
+        snapshot.stats = Stats();
+        if (coordinator_.SinkState() == WasapiSinkState::Running) {
+            snapshot.nativeElapsed100ns = nativeElapsed100ns_.load(std::memory_order_acquire);
+            snapshot.outputLead100ns = OutputLeadLocked(snapshot.stats.sink, snapshot.nativeElapsed100ns);
+            snapshot.pumpPeriodMs = pumpPeriodMs_.load(std::memory_order_acquire);
+        }
+    } else if (event == AudioCoreRuntimeEvent::Faulted ||
              (snapshot.asio && event == AudioCoreRuntimeEvent::Active))
         snapshot.stats.sink = coordinator_.Sink().Stats();
     std::lock_guard lock(pendingEventMutex_);
@@ -2084,10 +2089,7 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
     requiredPrebufferFrames_ = std::max<std::uint32_t>(
         config.sink.periodFrames ? config.sink.periodFrames * 5u : 0u,
         std::max<std::uint32_t>(1u, format.sampleRate / 10u));
-    nativePumpSampleRate_.store(format.sampleRate, std::memory_order_release);
-    nativePumpBufferedFrames_.store(
-        static_cast<std::uint64_t>(coordinator_.BufferedFrames()),
-        std::memory_order_release);
+    pumpPeriodMs_.store(10, std::memory_order_release);
     if (callbacks_.onConverterBound) callbacks_.onConverterBound(callbacks_.context, graphConverter_);
     Emit(AudioCoreRuntimeEvent::Bound, S_OK);
 }
@@ -2141,6 +2143,7 @@ void AudioCoreRuntime::TryResumePausedSinkLocked(bool requireFreshProducer) noex
     }
     resumePrebufferPending_ = false;
     resumeProducerPending_ = false;
+    const bool reopening = coordinator_.EndpointReleased();
     const HRESULT resume = coordinator_.ResumeEndpoint();
     if (FAILED(resume)) {
         if (ammod::audio::IsPlaybackRejection(resume)) {
@@ -2158,6 +2161,7 @@ void AudioCoreRuntime::TryResumePausedSinkLocked(bool requireFreshProducer) noex
         }
     } else {
         nextEndpointRetryTick_ = 0;
+        if (reopening) nativeElapsed100ns_.store(0, std::memory_order_release);
         Emit(AudioCoreRuntimeEvent::Active, S_OK);
         if (nativeStartedAfterUserPause_ && playbackStateAvailable_ &&
             observedPlaybackItem_ != 0 && observedPlaybackItem_ == pausedPlaybackItem_)
@@ -2288,6 +2292,7 @@ void AudioCoreRuntime::TryActivateLocked() noexcept {
     if (callbacks_.finalizeNativeHandoff) {
         callbacks_.finalizeNativeHandoff(callbacks_.context, nativeClient);
     }
+    nativeElapsed100ns_.store(0, std::memory_order_release);
     Emit(AudioCoreRuntimeEvent::Active, S_OK);
 }
 
@@ -2443,8 +2448,7 @@ void AudioCoreRuntime::RetireCaptureLocked(bool keepGraph, bool keepPendingCaptu
         coordinator_.Disable();
         graphBound_ = false;
         boundMediaGeneration_.store(0, std::memory_order_release);
-        nativePumpBufferedFrames_.store(0, std::memory_order_release);
-        nativePumpSampleRate_.store(0, std::memory_order_release);
+        pumpPeriodMs_.store(10, std::memory_order_release);
         requiredPrebufferFrames_ = 0;
         nextTelemetryTick_ = 0;
     }
@@ -2475,23 +2479,35 @@ bool AudioCoreRuntime::BuildFormat(const ConverterRegistrationSnapshot& snapshot
     return IsValidFormat(output);
 }
 
-std::uint32_t AudioCoreRuntime::NativePumpPeriodMs() const noexcept {
-    constexpr std::uint32_t kNominalMs = 10;
-    constexpr std::uint32_t kCatchUpMs = 9;
-    constexpr std::uint32_t kBackOffMs = 11;
+std::uint32_t AudioCoreRuntime::NativePumpPeriodMs(void* client, std::int64_t advanced) noexcept {
+    if (!UiEnabled() || !client || client != nativeClient_.load(std::memory_order_acquire)) return 10;
+    if (advanced > 0) nativeElapsed100ns_.fetch_add(advanced, std::memory_order_relaxed);
+    return pumpPeriodMs_.load(std::memory_order_acquire);
+}
 
-    const auto sampleRate = nativePumpSampleRate_.load(std::memory_order_acquire);
-    const auto bufferedFrames = nativePumpBufferedFrames_.load(std::memory_order_acquire);
-    if (!UiEnabled() || sampleRate < 8000 || sampleRate > 768000) return kNominalMs;
+std::int64_t AudioCoreRuntime::OutputLeadLocked(const WasapiSinkStats& sink,
+                                                 std::int64_t elapsed) const noexcept {
+    const auto latency = coordinator_.UsesAsio() ? sink.outputLatencyFrames
+                                                 : coordinator_.Sink().BufferFrames();
+    return PlaybackPacer::Lead(sink.submittedFrames, coordinator_.OutputFormat().sampleRate,
+                               latency, elapsed);
+}
 
-    // Keep a modest load-jitter reservoir without returning to the old 1+ s
-    // pause-latency buffer. 300-500 ms gives the producer substantially more
-    // scheduling headroom while the 9/10/11 ms loop still corrects clock drift.
-    const std::uint64_t lowWaterFrames = NativePumpLowWaterFrames(sampleRate);
-    const std::uint64_t highWaterFrames = sampleRate / 2u;
-    if (bufferedFrames < lowWaterFrames) return kCatchUpMs;
-    if (bufferedFrames > highWaterFrames) return kBackOffMs;
-    return kNominalMs;
+void AudioCoreRuntime::UpdatePacerLocked() noexcept {
+    std::uint32_t period = 10;
+    if (graphBound_ && nativeStarted_ && !userPauseIntent_ && !endOfStreamDrainPending_ &&
+        coordinator_.SinkState() == WasapiSinkState::Running) {
+        const auto sink = coordinator_.Sink().Stats();
+        const auto elapsed = nativeElapsed100ns_.load(std::memory_order_acquire);
+        const auto lead = OutputLeadLocked(sink, elapsed);
+        const auto queued = PlaybackPacer::Time(coordinator_.BufferedFrames(), graphRate_);
+        const auto devicePeriod = PlaybackPacer::Time(coordinator_.Sink().BufferFrames(),
+                                                      coordinator_.OutputFormat().sampleRate);
+        period = PlaybackPacer::PeriodMs(lead, queued,
+            coordinator_.BufferedBlocks() >= kProductionQueueCapacity * 3 / 4,
+            streamingProducerDrainPending_ || coordinator_.EndOfStreamSubmitted(), devicePeriod);
+    }
+    pumpPeriodMs_.store(period, std::memory_order_release);
 }
 
 std::uint32_t AudioCoreRuntime::PeriodFrames(std::uint32_t sampleRate) const noexcept {

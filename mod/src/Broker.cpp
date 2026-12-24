@@ -3,6 +3,7 @@
 #include "LosslessQualityPolicy.h"
 #include "IpcProtocol.h"
 #include "IpcTransport.h"
+#include "SharedRenderRecovery.h"
 #include "output_device/SelectedEndpoint.h"
 
 #include <windows.h>
@@ -12,6 +13,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <fstream>
 #include <filesystem>
 #include <iterator>
@@ -100,6 +103,16 @@ std::atomic<std::uint64_t> g_lastErrorDialogSignature{};
 std::vector<Client> g_clients;
 HANDLE g_authoritativeAgentPipe{INVALID_HANDLE_VALUE};
 ammod::output_device::OutputSelection g_appliedOutput;
+// Only an accepted Active event can arm recovery. Keep the actual old
+// selection if the user switches routes before its release is delivered.
+std::wstring g_runningAsio;
+std::condition_variable g_asioReleased;
+void ReleasedAsioLocked(DWORD exitingOwner = 0) {
+    if (g_runningAsio.empty()) return;
+    ammod::handoff::Schedule(g_runningAsio, exitingOwner);
+    g_runningAsio.clear();
+    g_asioReleased.notify_all();
+}
 ammod::output_device::SelectedEndpointStore& OutputStore() {
     static ammod::output_device::SelectedEndpointStore store;
     return store;
@@ -747,6 +760,9 @@ void RemoveClient(HANDLE pipe) {
         }
         std::erase_if(g_clients, [pipe](const Client& client) { return client.pipe == pipe; });
         if (removedRole == Role::Agent && pipe == g_authoritativeAgentPipe) {
+            // On Goodbye the Agent closes the pipe only after retiring its
+            // runtime. The packaged Agent process itself may linger for seconds.
+            ReleasedAsioLocked(g_shutdown.load() ? 0 : g_status.agentPid);
             g_authoritativeAgentPipe = INVALID_HANDLE_VALUE;
             g_status.agentPid = 0;
             const Client* successor{};
@@ -755,14 +771,14 @@ void RemoveClient(HANDLE pipe) {
                 if (!successor || PreferAgent({client.pid, client.created},
                                               {successor->pid, successor->created})) successor = &client;
             }
-            if (successor) {
+            if (successor && !g_shutdown.load()) {
                 SelectAgentLocked(successor->pipe, successor->pid);
                 status = g_status;
                 publishStatus = true;
             } else
             {
                 CoCreateGuid(&g_status.requestId);
-                const bool failedWhileRunning = g_status.enabledIntent &&
+                const bool failedWhileRunning = !g_shutdown.load() && g_status.enabledIntent &&
                     (g_status.state == RuntimeState::Requested ||
                      g_status.state == RuntimeState::Probing ||
                      g_status.state == RuntimeState::Initializing ||
@@ -872,6 +888,11 @@ void HandleMessage(const Message& incoming, HANDLE source) {
             if (std::none_of(g_clients.begin(), g_clients.end(), [&](const Client& client) {
                     return client.pipe == source && client.role == incoming.role && client.pid == incoming.senderPid;
                 })) return;
+            if (g_status.enabledIntent &&
+                (!wcsncmp(incoming.detail, L"playback_playing:", 17) ||
+                 !wcsncmp(incoming.detail, L"seek_begin", 11) ||
+                 !wcsncmp(incoming.detail, L"skip", 5)))
+                ammod::handoff::Cancel();
         }
         BroadcastToRole(incoming, Role::Agent);
         return;
@@ -887,6 +908,10 @@ void HandleMessage(const Message& incoming, HANDLE source) {
         if (incoming.role == Role::Agent &&
             (source != g_authoritativeAgentPipe || incoming.minor < 2 ||
              !IsEqualGUID(incoming.requestId, intentToken))) return;
+        if (incoming.type == MessageType::AsioReleased) {
+            if (incoming.role == Role::Agent) ReleasedAsioLocked();
+            return;
+        }
         const bool outputChanged = incoming.type == MessageType::OutputSelectionChanged ||
                                    incoming.type == MessageType::SetEnabled;
         if (outputChanged) {
@@ -903,6 +928,7 @@ void HandleMessage(const Message& incoming, HANDLE source) {
             }
             g_appliedOutput = *selected;
             const bool newIntent = selected->exclusive;
+            if (newIntent) ammod::handoff::Cancel();
             g_status.generation++;
             g_status.enabledIntent = newIntent ? 1 : 0;
             if (newIntent) {
@@ -956,6 +982,18 @@ void HandleMessage(const Message& incoming, HANDLE source) {
                     std::to_wstring(g_status.maxSourceSampleRate));
             }
         } else if (incoming.type == MessageType::StatusChanged && incoming.role == Role::Agent) {
+            if (incoming.state == RuntimeState::Active) {
+                ammod::handoff::Cancel();
+                g_runningAsio.clear();
+                if (g_status.enabledIntent && ammod::output_device::IsAsioRoute(g_appliedOutput.endpoint) &&
+                    !wcsncmp(incoming.format, L"ASIO / ", 7)) g_runningAsio = g_appliedOutput.endpoint;
+            } else if (incoming.state == RuntimeState::Probing && g_status.enabledIntent) {
+                ammod::handoff::Cancel();
+            } else if (incoming.state == RuntimeState::Off ||
+                       (incoming.state == RuntimeState::WaitingForStream &&
+                        !wcsncmp(incoming.detail, L"paused_endpoint_", 16))) {
+                ReleasedAsioLocked();
+            }
             const auto generation = std::max(g_status.generation + 1, incoming.generation);
             const auto persistedIntent = g_status.enabledIntent;
             const auto persistedHardwareBufferMs = g_status.hardwareBufferMs;
@@ -1035,6 +1073,8 @@ void HandleMessage(const Message& incoming, HANDLE source) {
 // Caller holds g_mutex. A connection is an authority boundary even when its
 // process ID is unchanged; status broadcasts can arrive out of order.
 void SelectAgentLocked(HANDLE pipe, DWORD pid) {
+    ammod::handoff::Cancel();
+    g_runningAsio.clear();
     g_authoritativeAgentPipe = pipe;
     g_status.agentPid = pid;
     CoCreateGuid(&g_status.requestId);
@@ -1125,7 +1165,12 @@ void ClientThread(HANDLE pipe) {
     if (publishAgentBoundary) Broadcast(initialStatus, nullptr);
 
     Message incoming{};
+    bool goodbyeSent = false;
     for (;;) {
+        if (!goodbyeSent && hello.role == Role::Agent && g_shutdown.load()) {
+            if (!WriteMessage(pipe, NewMessage(MessageType::Goodbye, Role::Broker))) break;
+            goodbyeSent = true;
+        }
         if (!ReadMessageTimeout(pipe, incoming, 250)) {
             if (GetLastError() == ERROR_TIMEOUT) continue;
             break;
@@ -1185,12 +1230,18 @@ int wmain() {
         return 4;
     }
 
+    ammod::handoff::StartWorker(Log);
+    DWORD result = 0;
     while (!g_shutdown.load()) {
         HANDLE pipe = CreateNamedPipeW(
             pipeName.c_str(), PIPE_ACCESS_DUPLEX,
             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT,
             8, 64 * 1024, 64 * 1024, 0, security.Attributes());
-        if (pipe == INVALID_HANDLE_VALUE) return 3;
+        if (pipe == INVALID_HANDLE_VALUE) {
+            result = 3;
+            g_shutdown.store(true);
+            break;
+        }
         bool connected = false;
         while (!g_shutdown.load()) {
             if (ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED) {
@@ -1212,7 +1263,17 @@ int wmain() {
         Log(L"accepted pipe client");
         std::thread(ClientThread, pipe).detach();
     }
+    {
+        // Keep the broker alive for a bounded release ack. Waiting solely for
+        // the Agent PID here would hold the very pipe that keeps ASIO open.
+        std::unique_lock lock(g_mutex);
+        if (!g_asioReleased.wait_for(lock, std::chrono::seconds(2), [] { return g_runningAsio.empty(); })) {
+            Log(L"ASIO handoff awaiting owner exit after Goodbye timeout");
+            ReleasedAsioLocked(g_status.agentPid);
+        }
+    }
+    ammod::handoff::FinishWorker();
     Log(L"companion shutdown complete");
     // No host remains. Terminate detached IPC workers without destructing mutexes under them.
-    ExitProcess(0);
+    ExitProcess(result);
 }

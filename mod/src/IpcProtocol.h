@@ -46,6 +46,9 @@ enum class MessageType : std::uint16_t {
     SetSourceSampleRateLimit = 12,
     // The UI has saved a complete selection. The Broker reads the latest one.
     OutputSelectionChanged = 13,
+    // Agent-only notification after an ASIO driver has been closed. No
+    // persisted state, request token or 2.x wire layout changes.
+    AsioReleased = 14,
 };
 
 enum class RuntimeState : std::uint16_t {
