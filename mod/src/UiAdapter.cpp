@@ -674,6 +674,9 @@ void ApplyStatus(const Controls::ToggleSwitch& toggle) {
         // Surface a component failure while preserving the user's intent;
         // "Waiting for playback" would hide the required repair.
         presentation = ErrorText(status.error);
+    } else if (std::wstring_view(status.detail) == L"paused_endpoint_release_warning") {
+        presentation = Localized(L"已暂停 · 释放设备时出现异常，恢复播放时将重新连接",
+                                 L"Paused · Output release warning. Reconnecting on resume.");
     } else if (std::wstring_view(status.detail) == L"paused_endpoint_released") {
         presentation = Localized(L"已暂停 · 输出设备已释放", L"Paused · Output device released");
     } else if (std::wstring_view(status.detail) == L"waiting_for_output_device") {

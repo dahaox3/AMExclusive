@@ -4,6 +4,8 @@
 
 # AMExclusive
 
+**0.3.9 checks ASIO shutdown on pause and exit.** AMExclusive records drain, driver stop and buffer disposal results in `am-exclusive.log`. A failed release now shows a warning on pause and keeps the queued music for resume. If the driver takes more than two seconds to return, the log identifies the pending operation. An [optional, silence-only check](mod/tests/README.md#asio-to-windows-shared-audio) measures Windows shared playback after ASIO exits. It runs separately from the player and never resets the device. Upgrades keep the saved output device, mode, conversion setting and source rate limit.
+
 **0.3.8 restores player status and lossless source selection on Apple Music 1.7.3.** It also fixes a first-play failure where the timeline advanced in silence until you switched tracks. AMExclusive now remembers the output start while it waits for the matching lossless decoder. The update keeps your saved output mode and device, ASIO and WASAPI support, pause and resume behavior, and the 48 / 96 / 192 kHz source limits.
 
 **0.3.7 fixes a cause of silence after a track change or seek.** An old 24-bit hint could prevent a 16-bit track at the same sample rate from starting. AMExclusive now checks the live lossless decoder, preserves the next song while the previous one finishes and identifies the new decoder when Apple Music rebuilds playback after a seek. This release keeps ASIO, saved output choices, pause and resume behavior, and the default 96 kHz source limit.

@@ -1,6 +1,8 @@
 #include "AgentOwnership.h"
+#include "IpcProtocol.h"
 #include "LosslessQualityPolicy.h"
 #include "audio_v2/AudioCoreGate.h"
+#include "SharedClockCheck.h"
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -10,7 +12,23 @@ void Require(bool condition, const char* label) {
 }
 
 int main() {
+    SharedClockCheck steady, stuck, jump, gap, slow, reversed;
+    for (unsigned t = 0; t <= 1500; t += 10) {
+        steady.Observe(t, 500 + t * 192);
+        stuck.Observe(t, (std::min)(t, 21u));
+        jump.Observe(t, t < 1400 ? 0 : 1500);
+        gap.Observe(t, t >= 400 && t < 810 ? 400 : t);
+        slow.Observe(t, t / 2);
+        reversed.Observe(t, t == 700 ? 600 : t);
+    }
+    Require(steady.Passed(1500, 192000, 80) && !steady.Passed(1500, 0, 80) &&
+            !steady.Passed(1500, 192000, 0), "shared clock requires frequency and buffer consumption");
+    for (const auto& trace : {stuck, jump, gap, slow, reversed})
+        Require(!trace.Passed(1500, 1000, 80), "reject stalled, jumping, slow and reversed shared clocks");
     using namespace ammod::ipc;
+    Require(CategorizeAudioError(ammod::audio::kAsioStopFailed) == ErrorCategory::EndpointReleaseFailed &&
+            CategorizeAudioError(ammod::audio::kAsioDisposeBuffersFailed) == ErrorCategory::EndpointReleaseFailed,
+            "ASIO teardown is distinct from initialization failure");
     AgentIdentity owner{};
     const AgentIdentity old{16640, 100}, successor{7884, 200};
     for (auto connection : {old, successor, old, successor, old, old, old})

@@ -264,9 +264,9 @@ void AudioCoreRuntime::OnTransportPlayPause(std::uint64_t revision) noexcept {
         resumePrebufferPending_ = false;
         resumeProducerPending_ = false;
         nativeStartedAfterUserPause_ = false;
-        coordinator_.PauseEndpoint();
+        const auto release = coordinator_.PauseEndpoint();
         nextEndpointRetryTick_ = 0;
-        if (coordinator_.EndpointReleased()) Emit(AudioCoreRuntimeEvent::EndpointReleased, S_OK);
+        if (release != S_FALSE) Emit(AudioCoreRuntimeEvent::EndpointReleased, release);
         return;
     }
 
@@ -304,9 +304,9 @@ void AudioCoreRuntime::OnTransportPlaybackState(std::uint64_t revision, bool pla
         userPauseIntent_ = true;
         resumePrebufferPending_ = false;
         resumeProducerPending_ = false;
-        coordinator_.PauseEndpoint();
+        const auto release = coordinator_.PauseEndpoint();
         nextEndpointRetryTick_ = 0;
-        if (coordinator_.EndpointReleased()) Emit(AudioCoreRuntimeEvent::EndpointReleased, S_OK);
+        if (release != S_FALSE) Emit(AudioCoreRuntimeEvent::EndpointReleased, release);
         return;
     }
     // Apple's logical state covers every playback entry point. Native graph
@@ -1738,7 +1738,8 @@ DWORD AudioCoreRuntime::WorkerMain() noexcept {
             }
             if (graphBound_ && !coordinator_.EndpointReleased() &&
                 coordinator_.Sink().ReconfigurationRequested()) {
-                coordinator_.PauseEndpoint();
+                const auto release = coordinator_.PauseEndpoint();
+                if (FAILED(release)) Emit(AudioCoreRuntimeEvent::Telemetry, release);
                 resumePrebufferPending_ = !userPauseIntent_;
                 nextEndpointRetryTick_ = 0;
             }
@@ -2046,6 +2047,7 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
     config.sink.alignmentRetries = 3;
     config.sink.lifecycleContext = callbacks_.context;
     config.sink.onLifecycle = callbacks_.onSinkLifecycle;
+    config.sink.onAsioRelease = callbacks_.onAsioRelease;
     config.queueCapacity = kProductionQueueCapacity;
     config.mediaGeneration = generation;
     // Local int32 has already passed through Apple's float32 P0 output. In

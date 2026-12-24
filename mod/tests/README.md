@@ -6,6 +6,55 @@
 
 For a physical Windows ASIO driver, `am_exclusive_asio_tests.exe --inspect <CLSID>` reports its current clock and timing. With the device idle, `am_exclusive_asio_tests.exe --silence <CLSID> <sample-rate>` opens, submits silence, drains, releases and reacquires it twice. This can change the hardware clock. Record the initial rate and restore it after the test.
 
+## ASIO to Windows shared audio
+
+0.3.9 adds release failures to `asio_output` and `playback_lifecycle`.
+The tests cover failed stop and buffer disposal, a missing drain callback,
+partial open, direct shutdown, repeat pause and resume from retained PCM.
+`asio_delayed_release` holds the mock driver until the control thread reports
+each slow call. These tests and the synthetic shared-clock traces in
+`regressions` use no audio hardware.
+
+In `am-exclusive.log`, look for `ASIO release complete` or `ASIO release warning`.
+The first failure is in `result`. The drain HRESULT and native ASIO `stop` and
+`disposeBuffers` results are independent. Zero means success and `skipped`
+means the call was unnecessary. A direct close can skip the drain.
+`releaseRefs` is the return value of COM Release. It cannot tell you whether
+Windows shared audio has recovered. If a wait exceeds two seconds, an
+`Asio…Pending` lifecycle entry identifies the current stage. The host keeps
+waiting so the driver thread cannot access freed memory.
+
+The following **manual hardware probe** sends only silence. It can temporarily
+interrupt other playback and change the DAC clock. Match the ASIO CLSID and
+Windows render endpoint to the same physical device. Record the initial ASIO
+rate with `--inspect` and use that rate for the final stream.
+
+```powershell
+cmake --build mod/build --config Release --target am_exclusive_endpoint_lease_probe am_exclusive_asio_tests
+$probe = '.\mod\build\Release\am_exclusive_endpoint_lease_probe.exe'
+& $probe --list-devices
+# Set $endpoint to the render ID and $driver to the ASIO CLSID including braces.
+& '.\mod\build\Release\am_exclusive_asio_tests.exe' --inspect $driver
+# Set $initialRate to the reported currentRate and $otherRate to another supported rate.
+& $probe --check-shared $endpoint
+& $probe --asio-cycle $driver $initialRate $endpoint
+& $probe --check-shared $endpoint
+& $probe --asio-pause-exit $driver $otherRate $initialRate $initialRate
+& $probe --check-shared $endpoint
+```
+
+Check each exit code. `--asio-cycle` pauses, tests shared audio, resumes from
+the retained queue and shuts down during playback. `--asio-pause-exit` rebuilds
+the listed streams in order, pauses the last one and exits. Each subsequent
+`--check-shared` starts a new process on that exact endpoint. It keeps refilling a
+silent shared stream for 1.5 seconds and compares the
+[device position and clock frequency](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclock-getposition)
+with elapsed time. Acceptance requires at least ten advances and five refills,
+no backward steps, gaps of at most 300 ms, and elapsed audio within 20% of
+wall time. A successful Start or a single advance cannot pass. This verifies
+the Windows render path. It does not test audible output or automatically
+reset hardware.
+
 ## Fork regression checks
 
 0.3.8 adds `apple_compatibility`. Test players exercise the three supported

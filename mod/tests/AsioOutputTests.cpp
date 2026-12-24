@@ -1,4 +1,5 @@
 #include "audio_v2/AsioExclusiveSink.h"
+#include "AudioErrors.h"
 #include "output_device/AsioDevices.h"
 
 #include <array>
@@ -45,6 +46,10 @@ struct Driver final : IASIO {
     long preferred{512};
     std::atomic<long> outputDelay{696};
     bool failStart{}, allowRateChange{}, created{}, disposed{}, released{}, running{};
+    ASIOError stopResult{ASE_OK}, disposeResult{ASE_OK};
+    unsigned stops{}, disposals{}, releases{};
+    HANDLE blockStop{}, blockDispose{};
+    ULONG referenceCount{};
     DWORD tid{};
     void Thread() {
         Check(tid == GetCurrentThreadId(), "driver control remains on its owner thread");
@@ -54,7 +59,9 @@ struct Driver final : IASIO {
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
     ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
-    ULONG STDMETHODCALLTYPE Release() override { Thread(); released = true; return 0; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        Thread(); Check(!created, "dispose before COM release"); ++releases; released = true; return referenceCount;
+    }
     ASIOBool init(void*) override { Thread(); released = disposed = false; return ASIOTrue; }
     void getDriverName(char*) override {}
     long getDriverVersion() override { return 2; }
@@ -64,7 +71,11 @@ struct Driver final : IASIO {
         if (failStart) return ASE_HWMalfunction;
         running = true; return ASE_OK;
     }
-    ASIOError stop() override { Thread(); running = false; return ASE_OK; }
+    ASIOError stop() override {
+        Thread(); ++stops;
+        if (blockStop) Check(WaitForSingleObject(blockStop, 6000) == WAIT_OBJECT_0, "stop warning arrived");
+        running = false; return stopResult;
+    }
     ASIOError getChannels(long* in, long* out) override { *in = 0; *out = 2; return ASE_OK; }
     ASIOError getLatencies(long* in, long* out) override { *in = 560; *out = outputDelay.load(); return ASE_OK; }
     ASIOError getBufferSize(long* lo, long* hi, long* pref, long* gran) override {
@@ -88,7 +99,9 @@ struct Driver final : IASIO {
         cb = callbacks; created = true; return ASE_OK;
     }
     ASIOError disposeBuffers() override {
-        Thread(); Check(created && !running, "stop before dispose"); created = false; disposed = true; return ASE_OK;
+        Thread(); Check(created && !running, "stop before dispose"); ++disposals;
+        if (blockDispose) Check(WaitForSingleObject(blockDispose, 6000) == WAIT_OBJECT_0, "close warning arrived");
+        created = false; disposed = true; return disposeResult;
     }
     ASIOError controlPanel() override { return ASE_NotPresent; }
     ASIOError future(long, void*) override { return ASE_NotPresent; }
@@ -143,6 +156,106 @@ void TestLayouts() {
         closer.join();
         Check(driver.disposed && driver.released, "buffers and driver released");
     }
+}
+
+struct ReleaseLog {
+    AsioReleaseReport last{};
+    DWORD caller{GetCurrentThreadId()};
+    unsigned count{};
+    static void Observe(void* context, const AsioReleaseReport& report) noexcept {
+        auto& self = *static_cast<ReleaseLog*>(context);
+        Check(driver.released && GetCurrentThreadId() == self.caller, "report after driver join on control thread");
+        self.last = report;
+        ++self.count;
+    }
+};
+
+void TestReleaseFailures() {
+    using namespace ammod::audio;
+    ReleaseLog log;
+    AsioExclusiveSink sink(Factory);
+    auto cfg = Config();
+    cfg.lifecycleContext = &log;
+    cfg.onAsioRelease = ReleaseLog::Observe;
+    driver.type = ASIOSTInt32LSB24;
+    for (unsigned scenario = 0; scenario < 4; ++scenario) {
+        driver.stopResult = scenario & 1 ? ASE_HWMalfunction : ASE_OK;
+        driver.disposeResult = scenario & 2 ? ASE_InvalidMode : ASE_OK;
+        driver.stops = driver.disposals = driver.releases = 0;
+        Source src;
+        Check(sink.Open(cfg) == S_OK && sink.Start(src) == S_OK, "open after previous cleanup");
+        for (int i = 0; i < 6; ++i) driver.cb->bufferSwitch(i & 1, ASIOTrue);
+        Check(sink.EndOfStreamComplete(), "release test precondition: completed media");
+        const auto hr = sink.DrainAndClose();
+        Check(FAILED(hr) == (scenario != 0) && sink.Stats().lastError == hr,
+              "a failed stop or dispose must reach the caller and diagnostics");
+        sink.Close();
+        const auto expected = scenario & 1 ? kAsioStopFailed : scenario & 2 ? kAsioDisposeBuffersFailed : S_OK;
+        Check(hr == expected && log.count == scenario + 1 && log.last.result == hr &&
+              log.last.drain == S_OK && log.last.stop == driver.stopResult &&
+              log.last.disposeBuffers == driver.disposeResult && log.last.references == 0 &&
+              log.last.sampleRate == 48000 && log.last.periodFrames == 512,
+              "keep first failure and report both raw codes exactly once");
+        Check(driver.stops == 1 && driver.disposals == 1 && driver.releases == 1,
+              "try all cleanup operations once despite errors");
+    }
+    Source src;
+    Check(sink.Open(cfg) == S_OK && sink.Start(src) == S_OK, "reopen for a missing callback");
+    const HRESULT timeout = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    Check(sink.DrainAndClose() == timeout && log.last.result == timeout && log.last.drain == timeout &&
+          log.last.stop == ASE_HWMalfunction && log.last.disposeBuffers == ASE_InvalidMode && driver.released,
+          "stalled drain still releases and keeps later driver failures visible");
+
+    Check(sink.Open(cfg) == S_OK && sink.Start(src) == S_OK, "reopen for direct shutdown");
+    sink.Stop();
+    Check(sink.State() == WasapiSinkState::Faulted && sink.Stats().lastError == kAsioStopFailed,
+          "do not restart a driver after it fails to stop");
+    sink.Close();
+    Check(log.count == 6 && !log.last.drain && log.last.result == kAsioStopFailed &&
+          log.last.stop == ASE_HWMalfunction && log.last.disposeBuffers == ASE_InvalidMode,
+          "Stop then Close retains failure without a drain");
+    driver.stopResult = driver.disposeResult = ASE_OK;
+    driver.failStart = true;
+    Check(sink.Open(cfg) == S_OK && FAILED(sink.Start(src)), "reject failed start");
+    sink.Close();
+    Check(log.count == 7 && !log.last.stop && !log.last.drain && log.last.disposeBuffers == ASE_OK,
+          "failed start disposes buffers without claiming a stop");
+    driver.failStart = false;
+    driver.referenceCount = 1;
+    Check(sink.Open(cfg) == S_OK && sink.Start(src) == S_OK, "open resets all release errors");
+    sink.Close();
+    Check(log.count == 8 && log.last.result == S_OK && !log.last.drain &&
+          log.last.stop == ASE_OK && log.last.disposeBuffers == ASE_OK && log.last.references == 1,
+          "remaining COM references are not an ASIO error");
+    driver.referenceCount = 0;
+    cfg.format.sampleRate = 96000;
+    Check(FAILED(sink.Open(cfg)) && log.count == 9 && !log.last.stop && !log.last.disposeBuffers &&
+          !log.last.sampleRate && !log.last.periodFrames, "partial open does not reuse old driver results");
+}
+
+void TestDelayedRelease() {
+    ReleaseLog log;
+    auto cfg = Config();
+    cfg.lifecycleContext = &log;
+    cfg.onAsioRelease = ReleaseLog::Observe;
+    cfg.onLifecycle = [](void*, WasapiSinkLifecycleEvent event, HRESULT hr) noexcept {
+        Check(hr == HRESULT_FROM_WIN32(ERROR_TIMEOUT), "slow call reports pending timeout");
+        if (event == WasapiSinkLifecycleEvent::AsioStopPending) SetEvent(driver.blockStop);
+        else if (event == WasapiSinkLifecycleEvent::AsioDisposeBuffersPending) SetEvent(driver.blockDispose);
+        else Check(false, "unexpected lifecycle notification");
+    };
+    driver.blockStop = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    driver.blockDispose = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    Check(driver.blockStop && driver.blockDispose, "create delayed driver gates");
+    AsioExclusiveSink sink(Factory);
+    Source src;
+    Check(sink.Open(cfg) == S_OK && sink.Start(src) == S_OK, "open delayed driver");
+    sink.Stop();
+    sink.Close();
+    Check(log.count == 1 && log.last.result == S_OK && log.last.stopMs >= 1900 &&
+          log.last.disposeMs >= 1900, "a pending warning is not a final failure");
+    CloseHandle(driver.blockStop); CloseHandle(driver.blockDispose);
+    driver.blockStop = driver.blockDispose = nullptr;
 }
 
 void TestFailureAndResume() {
@@ -239,11 +352,16 @@ int Hardware(const wchar_t* clsid, unsigned rate) {
 }
 } // namespace
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && !std::wcscmp(argv[1], L"--test-delayed-release")) {
+        TestDelayedRelease();
+        return 0;
+    }
     if (argc == 3 && !std::wcscmp(argv[1], L"--inspect")) return Inspect(argv[2]);
     if (argc == 4 && !std::wcscmp(argv[1], L"--silence"))
         return Hardware(argv[2], std::wcstoul(argv[3], nullptr, 10));
     if (argc != 1) return 1;
     TestLayouts();
+    TestReleaseFailures();
     TestFailureAndResume();
     std::puts("ASIO output regressions passed");
     return 0;

@@ -13,6 +13,10 @@ inline constexpr HRESULT kExclusiveFormatUnavailable =
     MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0x203);
 inline constexpr HRESULT kEndpointDrainTimeout =
     MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0x204);
+inline constexpr HRESULT kAsioStopFailed =
+    MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0x205);
+inline constexpr HRESULT kAsioDisposeBuffersFailed =
+    MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0x206);
 
 constexpr bool IsPlaybackRejection(HRESULT error) noexcept {
     return error == kUnsupportedLocalInt32 || error == kBitPerfectFormatUnavailable ||

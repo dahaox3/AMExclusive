@@ -1,5 +1,6 @@
 #include "AsioExclusiveSink.h"
 
+#include "../AudioErrors.h"
 #include "../output_device/AsioDevices.h"
 #include "ResamplingPolicy.h"
 
@@ -75,6 +76,7 @@ HRESULT AsioExclusiveSink::Open(const WasapiSinkConfig& config) noexcept {
     submitted_ = packets_ = silence_ = waits_ = starts_ = 0;
     quietPeriods_ = 0;
     running_ = waiting_ = eos_ = complete_ = blocked_ = drainRequested_ = reopen_ = false;
+    release_ = {};
     error_ = S_OK;
     request_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     reply_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -97,7 +99,25 @@ HRESULT AsioExclusiveSink::Call(Command command) noexcept {
     command_ = command;
     SetEvent(request_);
     const HANDLE handles[]{reply_, thread_};
-    return WaitForMultipleObjects(2, handles, FALSE, INFINITE) == WAIT_OBJECT_0 ? result_ : E_FAIL;
+    const DWORD wake = command == Command::Stop
+        ? WaitForDriver(handles, 2)
+        : WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+    return wake == WAIT_OBJECT_0 ? result_ : E_FAIL;
+}
+
+DWORD AsioExclusiveSink::WaitForDriver(const HANDLE* handles, DWORD count) noexcept {
+    // Report the current stage once per change during a prolonged wait. The
+    // STA can still touch this sink, so never detach it or free its source.
+    std::optional<WasapiSinkLifecycleEvent> reported;
+    for (;;) {
+        const auto wake = WaitForMultipleObjects(count, handles, FALSE, 2000);
+        if (wake != WAIT_TIMEOUT) return wake;
+        const auto pending = releaseStage_.load();
+        if (config_.onLifecycle && reported != pending) {
+            reported = pending;
+            config_.onLifecycle(config_.lifecycleContext, pending, HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+        }
+    }
 }
 
 DWORD WINAPI AsioExclusiveSink::RunThread(void* context) noexcept {
@@ -137,7 +157,10 @@ void AsioExclusiveSink::Run() noexcept {
                 state_ = WasapiSinkState::Running;
                 running_ = true;
             }
-        } else StopDriver();
+        } else {
+            StopDriver();
+            result_ = error_.load();
+        }
         SetEvent(reply_);
     }
     ReleaseDriver();
@@ -197,6 +220,8 @@ HRESULT AsioExclusiveSink::CreateDriverBuffers() noexcept {
     if (driver_->createBuffers(buffers_, 2, preferred, &callbacks_) != ASE_OK)
         return AUDCLNT_E_DEVICE_IN_USE;
     buffersCreated_ = true;
+    release_.sampleRate = format_.sampleRate;
+    release_.periodFrames = frames_;
     for (const auto& channel : buffers_) {
         for (void* buffer : channel.buffers) {
             if (!buffer) return E_POINTER;
@@ -222,8 +247,13 @@ HRESULT AsioExclusiveSink::Start(IIntegerPcmSource& source) noexcept {
     return Call(Command::Start);
 }
 
+void AsioExclusiveSink::RecordError(HRESULT hr) noexcept {
+    HRESULT expected = S_OK;
+    if (FAILED(hr)) error_.compare_exchange_strong(expected, hr);
+}
+
 void AsioExclusiveSink::Fail(HRESULT hr) noexcept {
-    error_ = hr;
+    RecordError(hr);
     state_ = WasapiSinkState::Faulted;
     SetEvent(drained_);
 }
@@ -304,45 +334,77 @@ long AsioExclusiveSink::Message(long selector, long value, void*, double*) noexc
 
 void AsioExclusiveSink::StopDriver() noexcept {
     running_ = false;
-    if (started_) { driver_->stop(); started_ = false; }
-    if (buffersCreated_) state_ = WasapiSinkState::Open;
+    if (started_) {
+        releaseStage_ = WasapiSinkLifecycleEvent::AsioStopPending;
+        const auto start = GetTickCount64();
+        release_.stop = driver_->stop();
+        release_.stopMs = GetTickCount64() - start;
+        started_ = false;
+        if (*release_.stop != asio::ASE_OK) RecordError(audio::kAsioStopFailed);
+        releaseStage_ = WasapiSinkLifecycleEvent::AsioClosePending;
+    }
+    if (buffersCreated_)
+        state_ = FAILED(error_.load()) ? WasapiSinkState::Faulted : WasapiSinkState::Open;
 }
 
 void AsioExclusiveSink::ReleaseDriver() noexcept {
     StopDriver();
     AsioExclusiveSink* self = this;
     if (active.compare_exchange_strong(self, nullptr)) {
+        releaseStage_ = WasapiSinkLifecycleEvent::AsioCallbacksPending;
         while (readers.load()) Sleep(1);
     }
-    if (buffersCreated_) { driver_->disposeBuffers(); buffersCreated_ = false; }
-    if (driver_) { driver_->Release(); driver_ = nullptr; }
+    if (buffersCreated_) {
+        releaseStage_ = WasapiSinkLifecycleEvent::AsioDisposeBuffersPending;
+        const auto start = GetTickCount64();
+        release_.disposeBuffers = driver_->disposeBuffers();
+        release_.disposeMs = GetTickCount64() - start;
+        buffersCreated_ = false;
+        if (*release_.disposeBuffers != asio::ASE_OK) RecordError(audio::kAsioDisposeBuffersFailed);
+    }
+    if (driver_) {
+        releaseStage_ = WasapiSinkLifecycleEvent::AsioComReleasePending;
+        const auto start = GetTickCount64();
+        release_.references = driver_->Release();
+        release_.releaseMs = GetTickCount64() - start;
+        driver_ = nullptr;
+    }
+    releaseStage_ = WasapiSinkLifecycleEvent::AsioClosePending;
 }
 
 void AsioExclusiveSink::Stop() noexcept {
     if (thread_ && (State() == WasapiSinkState::Running || State() == WasapiSinkState::Faulted))
-        (void)Call(Command::Stop);
+        RecordError(Call(Command::Stop));
 }
 
 HRESULT AsioExclusiveSink::DrainAndClose() noexcept {
-    HRESULT hr = error_;
     if (State() == WasapiSinkState::Running) {
+        const auto start = GetTickCount64();
         drainRequested_ = true;
         const auto ms = static_cast<std::uint64_t>(drainPeriods_ + 1u) * frames_ * 1000u / format_.sampleRate;
         const auto timeout = static_cast<DWORD>(std::clamp<std::uint64_t>(ms + 250u, 300u, 2000u));
-        hr = WaitForSingleObject(drained_, timeout) == WAIT_OBJECT_0
-            ? error_.load() : HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        const DWORD wait = WaitForSingleObject(drained_, timeout);
+        release_.drain = wait == WAIT_OBJECT_0 ? error_.load()
+            : HRESULT_FROM_WIN32(wait == WAIT_FAILED ? GetLastError() : ERROR_TIMEOUT);
+        release_.drainMs = GetTickCount64() - start;
+        RecordError(*release_.drain);
     }
     Close();
-    return hr;
+    return error_.load();
 }
 
 void AsioExclusiveSink::Close() noexcept {
     if (thread_) {
         command_ = Command::Exit;
         SetEvent(request_);
-        WaitForSingleObject(thread_, INFINITE);
+        WaitForDriver(&thread_, 1);
         CloseHandle(thread_);
         thread_ = nullptr;
+        // The driver STA has joined. Publish once, on the control thread,
+        // even if Stop was called separately or no drain was requested.
+        release_.result = error_.load();
+        if (release_.references && config_.onAsioRelease)
+            config_.onAsioRelease(config_.lifecycleContext, release_);
     }
     for (HANDLE* handle : {&request_, &reply_, &drained_, &latencyNotice_}) {
         if (*handle) { CloseHandle(*handle); *handle = nullptr; }

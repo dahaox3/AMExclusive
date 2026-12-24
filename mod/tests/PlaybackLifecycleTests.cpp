@@ -28,7 +28,8 @@ public:
         state = WasapiSinkState::Running;
         return S_OK;
     }
-    HRESULT DrainAndClose() noexcept override { Close(); return S_OK; }
+    HRESULT DrainAndClose() noexcept override { Close(); return drainResult; }
+    HRESULT drainResult{S_OK};
     void Stop() noexcept override { state = WasapiSinkState::Open; }
     void Close() noexcept override { state = WasapiSinkState::Closed; }
     WasapiSinkState State() const noexcept override { return state; }
@@ -709,7 +710,45 @@ struct AudioCoreRuntimeRegression {
               !ammod::ui::IsRowPlayButton(L"Heart", L"", L"Add to Playlist"), "only play controls confirm a row click");
     }
 
+    static void PauseReleaseFailure() {
+        for (bool legacy : {false, true}) {
+            CaptureEndpoint output;
+            struct Observed { HRESULT result{}; unsigned releases{}; } observed;
+            AudioCoreRuntime r;
+            auto& c = r.coordinator_;
+            const auto decoder = reinterpret_cast<void*>(0x1000);
+            Register(r, decoder, 44100);
+            Bind(r, decoder, 44100);
+            c.sink_.store(&output);
+            Pcm(r, decoder, 44100);
+            Pcm(r, decoder, 44100);
+            Check(c.OpenEndpoint() == S_OK && c.Start() == S_OK, "open test output before pause");
+            const auto queued = c.PendingSourceFrames();
+            output.drainResult = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+            r.callbacks_.context = &observed;
+            r.callbacks_.onEvent = [](void* context, AudioCoreRuntimeEvent event, HRESULT hr) noexcept {
+                if (event != AudioCoreRuntimeEvent::EndpointReleased) return;
+                auto& out = *static_cast<Observed*>(context);
+                ++out.releases; out.result = hr;
+            };
+            if (legacy) r.OnTransportPlayPause(1);
+            else r.OnTransportPlaybackState(1, false, 42);
+            r.FlushPendingEvents(); // no runtime worker in this fixture
+            Check(observed.releases == 1 && observed.result == output.drainResult,
+                  "pause must not publish release success after a drain error");
+            r.OnTransportPlaybackState(2, false, 42);
+            r.FlushPendingEvents();
+            Check(observed.releases == 1 && c.EndpointReleased() && r.UiEnabled() &&
+                  queued == 2 && c.PendingSourceFrames() == queued, "repeated pause keeps error and PCM");
+            c.sink_.store(&output); // pause reselects the configured backend
+            Check(c.ResumeEndpoint() == S_OK && !c.EndpointReleased() &&
+                  c.PendingSourceFrames() == 0 && output.stereo[0] == 0x20000000,
+                  "resume retained PCM after a failed drain without a new producer block");
+        }
+    }
+
     static void Run() {
+        PauseReleaseFailure();
         FirstPlayWithLateDecoder();
         CrossThreadPrecision();
         SameRateHandoffWithLivePredecessor();

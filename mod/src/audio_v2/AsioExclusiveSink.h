@@ -4,11 +4,24 @@
 #include "PlaybackSink.h"
 
 #include <atomic>
+#include <optional>
 #include <vector>
 
 namespace ammod::audio_v2 {
 
 using AsioDriverFactory = HRESULT (*)(const CLSID&, asio::IASIO**) noexcept;
+
+// One report per acquired driver, including partial opens and direct shutdown.
+// Unattempted operations are distinct from success. COM's remaining reference
+// count is diagnostic only and says nothing about the Windows shared clock.
+struct AsioReleaseReport final {
+    std::uint32_t sampleRate{}, periodFrames{};
+    std::optional<HRESULT> drain;
+    std::optional<asio::ASIOError> stop, disposeBuffers;
+    std::optional<ULONG> references;
+    ULONGLONG drainMs{}, stopMs{}, disposeMs{}, releaseMs{};
+    HRESULT result{S_OK};
+};
 
 class AsioExclusiveSink final : public IPlaybackSink {
 public:
@@ -35,10 +48,12 @@ private:
     static DWORD WINAPI RunThread(void* context) noexcept;
     void Run() noexcept;
     HRESULT Call(Command command) noexcept;
+    DWORD WaitForDriver(const HANDLE* handles, DWORD count) noexcept;
     HRESULT CreateDriverBuffers() noexcept;
     void StopDriver() noexcept;
     void RefreshLatency() noexcept;
     void ReleaseDriver() noexcept;
+    void RecordError(HRESULT error) noexcept;
     void Render(long half) noexcept;
     void Fail(HRESULT error) noexcept;
     static void Switch(long half, asio::ASIOBool direct) noexcept;
@@ -69,6 +84,8 @@ private:
     unsigned quietPeriods_{}; // render callback only
     std::atomic<std::uint64_t> submitted_{}, packets_{}, silence_{}, waits_{}, starts_{};
     std::atomic<HRESULT> error_{S_OK};
+    AsioReleaseReport release_{};
+    std::atomic<WasapiSinkLifecycleEvent> releaseStage_{WasapiSinkLifecycleEvent::AsioClosePending};
 };
 
 } // namespace ammod::audio_v2

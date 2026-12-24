@@ -87,6 +87,7 @@ enum class ErrorCategory : std::uint16_t {
     BitPerfectFormatUnavailable,
     ExclusiveFormatUnavailable,
     EndpointDrainTimeout,
+    EndpointReleaseFailed,
 };
 
 #pragma pack(push, 1)
@@ -145,6 +146,9 @@ inline ErrorCategory CategorizeAudioError(HRESULT hr) noexcept {
     case ammod::audio::kExclusiveFormatUnavailable:
         return ErrorCategory::ExclusiveFormatUnavailable;
     case ammod::audio::kEndpointDrainTimeout: return ErrorCategory::EndpointDrainTimeout;
+    case ammod::audio::kAsioStopFailed:
+    case ammod::audio::kAsioDisposeBuffersFailed:
+        return ErrorCategory::EndpointReleaseFailed;
     case HRESULT_FROM_WIN32(ERROR_TIMEOUT): return ErrorCategory::Timeout;
     case AUDCLNT_E_UNSUPPORTED_FORMAT: return ErrorCategory::FormatUnsupported;
     case AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED: return ErrorCategory::ExclusiveNotAllowed;

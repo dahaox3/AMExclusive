@@ -22,10 +22,17 @@ enum class WasapiSinkLifecycleEvent : std::uint8_t {
     StopExit,
     CloseEnter,
     CloseExit,
+    AsioStopPending,
+    AsioCallbacksPending,
+    AsioDisposeBuffersPending,
+    AsioComReleasePending,
+    AsioClosePending,
 };
 
 using WasapiSinkLifecycleCallback = void (*)(
     void* context, WasapiSinkLifecycleEvent event, HRESULT result) noexcept;
+struct AsioReleaseReport;
+using AsioReleaseCallback = void (*)(void* context, const AsioReleaseReport& report) noexcept;
 
 struct WasapiSinkConfig final {
     PcmFormat format{};
@@ -45,6 +52,7 @@ struct WasapiSinkConfig final {
     HANDLE sourceReadyEvent{};
     void* lifecycleContext{};
     WasapiSinkLifecycleCallback onLifecycle{};
+    AsioReleaseCallback onAsioRelease{};
 };
 
 struct WasapiSinkStats final {

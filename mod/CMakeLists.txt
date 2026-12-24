@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(AMExclusive VERSION 0.3.8 LANGUAGES CXX RC)
+project(AMExclusive VERSION 0.3.9 LANGUAGES CXX RC)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "AMExclusive supports Windows x64 only")
@@ -201,6 +201,8 @@ if(BUILD_TESTING)
   target_compile_definitions(am_exclusive_asio_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_link_libraries(am_exclusive_asio_tests PRIVATE ole32 uuid advapi32)
   add_test(NAME asio_output COMMAND am_exclusive_asio_tests)
+  add_test(NAME asio_delayed_release COMMAND am_exclusive_asio_tests --test-delayed-release)
+  set_tests_properties(asio_delayed_release PROPERTIES TIMEOUT 20)
   add_executable(am_exclusive_lifecycle_tests tests/PlaybackLifecycleTests.cpp
     src/audio_v2/AudioCoreRuntime.cpp src/audio_v2/AudioCoreCoordinator.cpp
     src/audio_v2/AsioExclusiveSink.cpp src/output_device/AsioDevices.cpp

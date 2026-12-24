@@ -199,16 +199,18 @@ void AudioCoreCoordinator::SetOutputDevice(std::wstring_view endpoint, std::wstr
     if (Output().State() == WasapiSinkState::Closed) SelectConfiguredSink();
 }
 
-void AudioCoreCoordinator::PauseEndpoint() noexcept {
+HRESULT AudioCoreCoordinator::PauseEndpoint() noexcept {
     if (gate_.Phase() == AudioCoreGatePhase::Active &&
         !endpointReleased_ && Output().State() != WasapiSinkState::Closed) {
         resumeConfig_ = config_.sink;
         resumeFormat_ = Output().Format();
         resumeConfig_.primeWithSilence = true;
-        (void)Output().DrainAndClose();
+        const auto result = Output().DrainAndClose();
         SelectConfiguredSink();
         endpointReleased_ = true;
+        return result;
     }
+    return S_FALSE;
 }
 
 HRESULT AudioCoreCoordinator::ResumeEndpoint() noexcept {

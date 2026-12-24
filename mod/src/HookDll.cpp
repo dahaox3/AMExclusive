@@ -1908,17 +1908,20 @@ void AudioCoreRuntimeEventCallback(void*, const ammod::audio_v2::AudioCoreRuntim
         break;
     }
     case ammod::audio_v2::AudioCoreRuntimeEvent::EndpointReleased:
-    case ammod::audio_v2::AudioCoreRuntimeEvent::EndpointWaiting:
-        Log(event == ammod::audio_v2::AudioCoreRuntimeEvent::EndpointReleased
-            ? L"exclusive endpoint released for pause; PCM queue retained"
-            : L"exclusive endpoint reacquire pending result=" + HResultText(result));
+    case ammod::audio_v2::AudioCoreRuntimeEvent::EndpointWaiting: {
+        const bool paused = event == ammod::audio_v2::AudioCoreRuntimeEvent::EndpointReleased;
+        if (!paused) Log(L"exclusive endpoint reacquire pending result=" + HResultText(result));
+        else if (FAILED(result))
+            Log(L"exclusive endpoint release warning on pause, PCM queue retained result=" + HResultText(result));
+        else Log(L"exclusive endpoint released for pause; PCM queue retained");
         SendAgentEvent(ammod::ipc::MessageType::StatusChanged,
                        ammod::ipc::RuntimeState::WaitingForStream, true, {}, nullptr, result,
                        ammod::ipc::CategorizeAudioError(result),
-                       event == ammod::audio_v2::AudioCoreRuntimeEvent::EndpointReleased
-                           ? L"paused_endpoint_released" : L"waiting_for_output_device",
+                       !paused ? L"waiting_for_output_device" :
+                           FAILED(result) ? L"paused_endpoint_release_warning" : L"paused_endpoint_released",
                        {}, snapshot.contextToken, snapshot.epoch);
         break;
+    }
     case ammod::audio_v2::AudioCoreRuntimeEvent::Disabled:
         SendAgentEvent(ammod::ipc::MessageType::StatusChanged,
                        ammod::ipc::RuntimeState::Off, false, {}, nullptr, S_OK,
@@ -1945,6 +1948,7 @@ void AudioCoreRuntimeEventCallback(void*, const ammod::audio_v2::AudioCoreRuntim
             L" underruns=" + std::to_wstring(sink.underruns) +
             L" getFailures=" + std::to_wstring(sink.getBufferFailures) +
             L" releaseFailures=" + std::to_wstring(sink.releaseBufferFailures) +
+            L" result=" + HResultText(result) +
             L" rawFillCalls=" + std::to_wstring(fill.rawFillCalls) +
             L" fillSuccessWithData=" + std::to_wstring(fill.fillSuccessWithData) +
             L" fillSuccessZeroPackets=" + std::to_wstring(fill.fillSuccessZeroPackets) +
@@ -3172,6 +3176,11 @@ const wchar_t* WasapiSinkLifecycleText(
     case Event::StopExit: return L"StopExit";
     case Event::CloseEnter: return L"CloseEnter";
     case Event::CloseExit: return L"CloseExit";
+    case Event::AsioStopPending: return L"AsioStopPending";
+    case Event::AsioCallbacksPending: return L"AsioCallbacksPending";
+    case Event::AsioDisposeBuffersPending: return L"AsioDisposeBuffersPending";
+    case Event::AsioComReleasePending: return L"AsioComReleasePending";
+    case Event::AsioClosePending: return L"AsioClosePending";
     }
     return L"Unknown";
 }
@@ -3180,6 +3189,21 @@ void V2OnSinkLifecycle(void*, ammod::audio_v2::WasapiSinkLifecycleEvent event,
                        HRESULT result) noexcept {
     Log(L"v2 sink lifecycle event=" + std::wstring(WasapiSinkLifecycleText(event)) +
         L" qpc=" + std::to_wstring(CurrentQpc()) + L" result=" + HResultText(result));
+}
+
+void V2OnAsioRelease(void*, const ammod::audio_v2::AsioReleaseReport& report) noexcept {
+    const auto code = [](const auto& value) {
+        return value ? std::to_wstring(*value) : std::wstring(L"skipped");
+    };
+    Log(std::wstring(FAILED(report.result) ? L"ASIO release warning" : L"ASIO release complete") +
+        L" result=" + HResultText(report.result) +
+        L" rate=" + std::to_wstring(report.sampleRate) +
+        L" periodFrames=" + std::to_wstring(report.periodFrames) +
+        L" drain=" + (report.drain ? HResultText(*report.drain) : L"skipped") +
+        L" drainMs=" + std::to_wstring(report.drainMs) +
+        L" stop=" + code(report.stop) + L" stopMs=" + std::to_wstring(report.stopMs) +
+        L" disposeBuffers=" + code(report.disposeBuffers) + L" disposeMs=" + std::to_wstring(report.disposeMs) +
+        L" releaseRefs=" + code(report.references) + L" releaseMs=" + std::to_wstring(report.releaseMs));
 }
 
 void V2OnNativeInitialize(void* context, void* client, const wchar_t* endpoint,
@@ -3771,7 +3795,7 @@ DWORD WINAPI InitializeHooks(void*) {
         &V2ResumeNativeGraphAfterFailedHandoff, kNativeAcquisitionPassthrough,
         g_nativeTraceEnabled.load(std::memory_order_acquire),
         &AudioCoreRuntimeEventCallback, &CaptureRuntimeEventContext, &PublishRuntimeEventBoundary,
-        &TryAcquirePcmProducer, &ReleasePcmProducer, &PromoteBoundLocalConverter};
+        &TryAcquirePcmProducer, &ReleasePcmProducer, &PromoteBoundLocalConverter, &V2OnAsioRelease};
     if (!g_audioCoreRuntime.Start(runtimeCallbacks)) {
         Log(L"audio core v2 runtime worker failed to start; core remains fail-closed");
     }

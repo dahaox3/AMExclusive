@@ -56,6 +56,7 @@ struct AudioCoreRuntimeCallbacks final {
     bool (*tryAcquireProducer)(void*) noexcept{};
     void (*releaseProducer)(void*) noexcept{};
     void (*onConverterBound)(void*, void*) noexcept{};
+    AsioReleaseCallback onAsioRelease{};
 };
 
 struct AudioCorePcmFillStats final {

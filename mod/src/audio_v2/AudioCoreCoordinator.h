@@ -64,7 +64,9 @@ public:
     // until Start succeeds and CommitCutover runs.
     HRESULT OpenEndpoint() noexcept;
     HRESULT Start() noexcept;
-    void PauseEndpoint() noexcept;
+    // S_FALSE means there was nothing to close. Even on a drain/driver error
+    // the local sink has closed, so resume must reopen against the retained PCM.
+    HRESULT PauseEndpoint() noexcept;
     HRESULT ResumeEndpoint() noexcept;
     void SetOutputDevice(std::wstring_view endpoint, std::wstring_view clsid);
     bool EndpointReleased() const noexcept { return endpointReleased_; }
