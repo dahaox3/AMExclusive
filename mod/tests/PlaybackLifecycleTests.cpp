@@ -3,6 +3,7 @@
 #include "TrackSelectionGesture.h"
 #include <cstdio>
 #include <cstdlib>
+#include <utility>
 
 void Check(bool condition, const char* label) {
     if (!condition) { std::fprintf(stderr, "FAIL: %s\n", label); std::exit(1); }
@@ -84,7 +85,7 @@ struct AudioCoreRuntimeRegression {
         Check(r.OnPcmOutput(converter, format, {1, &buffer}, 2), "capture known PCM frames");
     }
     static void VerifyFirstSamples(AudioCoreRuntime& r, CaptureEndpoint& output,
-                                   unsigned rate, unsigned bits) {
+                                   unsigned rate, unsigned bits, bool resumeFromPause = false) {
         auto& c = r.coordinator_;
         c.sink_.store(&output);
         r.callbacks_.prepareNativeHandoff = [](void*, void*) noexcept { return S_OK; };
@@ -93,11 +94,103 @@ struct AudioCoreRuntimeRegression {
         for (unsigned n = 0; n < 3; ++n)
             Check(c.PushP0Interleaved(2 + n * kMaxBlockFrames, pcm.data(), kMaxBlockFrames, false, false),
                   "prebuffer following the two known frames");
+        if (resumeFromPause) {
+            r.TryActivateLocked();
+            Check(r.userPauseIntent_ && c.Phase() == AudioCoreGatePhase::Capturing &&
+                  output.State() == WasapiSinkState::Closed,
+                  "a fully buffered first song stays silent until resumed");
+            r.OnTransportPlaybackState(2, true, 42);
+        }
         r.TryActivateLocked();
         Check(c.Phase() == AudioCoreGatePhase::Active && output.Format().sampleRate == rate &&
               output.Format().sourceValidBits == bits &&
               output.stereo == std::array<std::int32_t, 4>{0x20000000, -0x20000000, 0x40000000, -0x40000000},
               "endpoint receives the correct source format and first stereo samples");
+    }
+    static void FirstPlayWithLateDecoder() {
+        const auto parent = reinterpret_cast<void*>(0x5100);
+        const auto child = reinterpret_cast<void*>(0x5200);
+        const auto probe = reinterpret_cast<void*>(0x5300);
+        const auto decoder = reinterpret_cast<void*>(0x5400);
+        const auto client = reinterpret_cast<void*>(0x5500);
+        const auto other = reinterpret_cast<void*>(0x5600);
+        // On first Play, an AAC probe disappears before the child knows its
+        // format. Only the parent starts. The ALAC cookie and its descriptor
+        // arrive later, without a second Initialize or Start.
+        const auto start = [&](AudioCoreRuntime& r, unsigned rate, void* started) {
+            r.uiEnabled_.store(true);
+            Register(r, probe, rate, 32, 1, 0x71616163);
+            r.OnConverterDisposed(probe);
+            r.OnAudioUnitInitialized(parent, nullptr, 44100, 2,
+                                     rate == 44100 ? 0 : 32, rate == 44100 ? 1 : 2);
+            r.OnAudioUnitInitialized(child, nullptr, rate, 2, 0);
+            r.OnAudioUnitStarted(started);
+            r.OnNativeClientStarted(client, S_OK);
+            const ApplePcmFormatView qlac{0x716c6163, 0, 0, 4096, 0, 2, 0, rate};
+            const ApplePcmFormatView pcm{kAppleLinearPcm, 0x29, 4, 1, 4, 2, 32, rate};
+            r.OnConverterCreated(probe, qlac, pcm, rate == 44100 ? 4 : 5);
+            Check(r.IsConverterRegistered(probe), "register first-play QLAC probe");
+            r.OnConverterDisposed(probe);
+            Check(!r.BoundConverter(), "transient first-play probes cannot capture");
+        };
+        const auto refresh = [&](AudioCoreRuntime& r, unsigned rate, unsigned bits, void* handle) {
+            const ApplePcmFormatView alac{0x616c6163, 1, 0, 4096, 0, 2, 0, rate};
+            const ApplePcmFormatView pcm{kAppleLinearPcm, 0x29, 4, 1, 4, 2, 32, rate};
+            r.OnConverterSourcePrecision(decoder, bits, rate, 2);
+            r.OnConverterCreated(handle, alac, pcm, rate == 44100 ? 5 : 6, true);
+        };
+        for (const auto [rate, bits] : {std::pair{44100u, 16u}, std::pair{44100u, 24u},
+                                       std::pair{48000u, 24u}}) {
+            CaptureEndpoint output;
+            AudioCoreRuntime r;
+            start(r, rate, parent);
+            refresh(r, rate, bits, decoder);
+            Check(r.BoundConverter() == decoder && r.graphStarted_ &&
+                  r.graphOutputUnit_ == parent && r.graphUnit_ == child,
+                  "first Play retains parent Start and binds the late ALAC decoder");
+            Pcm(r, decoder, rate);
+            VerifyFirstSamples(r, output, rate, bits);
+        }
+        {
+            CaptureEndpoint output;
+            AudioCoreRuntime r;
+            start(r, 44100, other);
+            refresh(r, 44100, 16, decoder);
+            Check(!r.BoundConverter() && !r.graphStarted_,
+                  "an unrelated Start does not authorize a late decoder");
+            r.OnAudioUnitStarted(parent);
+            Check(r.BoundConverter() == decoder, "a matching parent can also start after refresh");
+            r.OnTransportPlaybackState(1, false, 42);
+            Pcm(r, decoder, 44100);
+            VerifyFirstSamples(r, output, 44100, 16, true);
+        }
+        enum class Cancel { Stop, Teardown, Skip, Seek, OtherHandle, OtherRate, Ambiguous, Reused };
+        for (auto reason : {Cancel::Stop, Cancel::Teardown, Cancel::Skip, Cancel::Seek,
+                            Cancel::OtherHandle, Cancel::OtherRate, Cancel::Ambiguous, Cancel::Reused}) {
+            AudioCoreRuntime r;
+            start(r, 48000, parent);
+            switch (reason) {
+            case Cancel::Stop: r.OnAudioUnitStopped(parent); break;
+            case Cancel::Teardown: r.OnAudioUnitUninitialized(child); break;
+            case Cancel::Skip: r.OnTransportSkipArm(1); r.OnTransportSkip(1); break;
+            case Cancel::Seek: r.OnTransportSeekBegin(1); break;
+            case Cancel::Ambiguous: Register(r, other, 48000, 24, 5); break;
+            case Cancel::OtherHandle:
+            case Cancel::OtherRate:
+            case Cancel::Reused: break;
+            }
+            if (reason == Cancel::Reused) {
+                r.OnConverterSourcePrecision(decoder, 24, 48000, 2);
+                r.OnConverterDisposed(decoder);
+                const ApplePcmFormatView alac{0x616c6163, 1, 0, 4096, 0, 2, 0, 48000};
+                const ApplePcmFormatView pcm{kAppleLinearPcm, 0x29, 4, 1, 4, 2, 32, 48000};
+                r.OnConverterCreated(decoder, alac, pcm, 6, true);
+            } else {
+                refresh(r, reason == Cancel::OtherRate ? 44100 : 48000, 24,
+                        reason == Cancel::OtherHandle ? other : decoder);
+            }
+            Check(!r.BoundConverter(), "cancelled, ambiguous or unrelated late decoder stays unbound");
+        }
     }
     static void CrossThreadPrecision() {
         const auto decoder = reinterpret_cast<void*>(0x4100);
@@ -617,6 +710,7 @@ struct AudioCoreRuntimeRegression {
     }
 
     static void Run() {
+        FirstPlayWithLateDecoder();
         CrossThreadPrecision();
         SameRateHandoffWithLivePredecessor();
         SeekWithTransientDecoders();

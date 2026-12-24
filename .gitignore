@@ -5,6 +5,7 @@
 /artifacts/
 /scripts/
 /mod/tests/*
+!/mod/tests/AppleCompatibilityTests.cpp
 !/mod/tests/OutputSelectionTests.cpp
 !/mod/tests/InstallerOutputSelection.Tests.ps1
 !/mod/tests/WasapiDrainProbe.cpp

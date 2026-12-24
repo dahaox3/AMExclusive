@@ -397,6 +397,7 @@ void AudioCoreRuntime::OnTransportSkip(std::uint64_t epoch) noexcept {
         transportSkipArmEpoch_.store(0, std::memory_order_release);
         transportSkipArmGeneration_.store(0, std::memory_order_release);
         const auto currentGeneration = boundMediaGeneration_.load(std::memory_order_acquire);
+        if (!armedGeneration && !currentGeneration) lateDecoder_ = {};
         if (armedGeneration == 0 || currentGeneration != armedGeneration) {
             TryActivateLocked();
             Wake();
@@ -605,6 +606,11 @@ void AudioCoreRuntime::OnConverterCreated(void* converter,
     // invalidates the request before a reused address can be registered again.
     ControlScope lock(*this);
     if (!UiEnabled() || !registry_.Register(registration, descriptorRefresh)) return;
+    if (converter == lateDecoder_.cookieConverter &&
+        (!descriptorRefresh || source.sampleRate != graphRate_ ||
+         source.channelsPerFrame != graphChannels_)) {
+        lateDecoder_.cookieConverter = nullptr;
+    }
     if (pendingGraphBind_.converter == converter) {
         pendingGraphBind_.observationId = observationId;
         ConverterRegistrationSnapshot refreshed{};
@@ -617,7 +623,9 @@ void AudioCoreRuntime::OnConverterCreated(void* converter,
     const auto pendingChannels = pendingCompressedChannels_.load(std::memory_order_acquire);
     const auto pendingBits = pendingCompressedBits_.load(std::memory_order_acquire);
     if (source.formatId == kAlac || source.formatId == kQlac) {
-        if (pendingRate == destination.sampleRate && pendingChannels == destination.channelsPerFrame &&
+        if (converter == lateDecoder_.cookieConverter) {
+            TryBindLateDecoderLocked();
+        } else if (pendingRate == destination.sampleRate && pendingChannels == destination.channelsPerFrame &&
             IsSupportedSourceDepth(static_cast<std::uint16_t>(pendingBits))) {
             registry_.UpdateSourcePrecision(converter, pendingBits, pendingRate, pendingChannels);
         }
@@ -650,9 +658,18 @@ void AudioCoreRuntime::OnConverterSourcePrecision(void* converter,
                                                   std::uint32_t sampleRate,
                                                   std::uint32_t channels) noexcept {
     if (!UiEnabled()) return;
+    ControlScope lock(*this);
     pendingCompressedRate_.store(sampleRate, std::memory_order_release);
     pendingCompressedChannels_.store(channels, std::memory_order_release);
     pendingCompressedBits_.store(sourceBitDepth, std::memory_order_release);
+    if (lateDecoder_.parent && sampleRate == graphRate_ && channels == graphChannels_) {
+        // The cookie can precede the first registration of this exact handle.
+        // Do not lend its precision to a different, still-live decoder.
+        lateDecoder_.cookieConverter = converter;
+        lateDecoder_.cookieBits = sourceBitDepth;
+        TryBindLateDecoderLocked();
+        return;
+    }
     void* matchedConverter = nullptr;
     const bool direct = registry_.UpdateSourcePrecision(
         converter, sourceBitDepth, sampleRate, channels);
@@ -662,7 +679,6 @@ void AudioCoreRuntime::OnConverterSourcePrecision(void* converter,
     } else {
         matchedConverter = converter;
     }
-    ControlScope lock(*this);
     if (!graphConverter_ && graphUnit_ && graphRate_ == sampleRate &&
         graphChannels_ == channels) {
         void* candidate = matchedConverter;
@@ -798,6 +814,7 @@ void AudioCoreRuntime::RequestLocalSuccessorBind(void* converter) noexcept {
 void AudioCoreRuntime::OnConverterDisposed(void* converter) noexcept {
     if (!UiEnabled() || !converter) return;
     ControlScope lock(*this);
+    if (converter == lateDecoder_.cookieConverter) lateDecoder_.cookieConverter = nullptr;
     const bool owner = boundConverter_.load(std::memory_order_acquire) == converter;
     if (owner && RetireDirectSelectionLocked(true)) {
         registry_.Retire(converter);
@@ -1006,6 +1023,30 @@ void* AudioCoreRuntime::ResolveAdvisoryDecoderLocked(void* unit, std::uint32_t s
     return converter;
 }
 
+void AudioCoreRuntime::TryBindLateDecoderLocked() noexcept {
+    const auto decoder = lateDecoder_.cookieConverter;
+    if (!decoder || !graphStarted_ || graphBound_ || graphConverter_ ||
+        !graphUnit_ || pendingGraphBind_.converter || seekFence_ ||
+        endOfStreamDrainPending_ || streamingProducerDrainPending_) return;
+    ConverterRegistrationSnapshot live{};
+    void* unique{};
+    std::uint32_t bits{};
+    if (!registry_.Snapshot(decoder, live) || live.registrationId <= lateDecoder_.lastRegistration ||
+        !live.registration.observationId ||
+        (live.registration.encodedFormat != kAlac && live.registration.encodedFormat != kQlac) ||
+        !registry_.FindCandidateAnyPrecision(graphRate_, graphChannels_, 0, unique, bits, true) ||
+        unique != decoder || (bits && bits != lateDecoder_.cookieBits) ||
+        !registry_.UpdateSourcePrecision(decoder, lateDecoder_.cookieBits, graphRate_, graphChannels_)) {
+        return;
+    }
+    graphConverter_ = decoder;
+    graphSourceBits_ = lateDecoder_.cookieBits;
+    graphObservationId_ = live.registration.observationId;
+    lateDecoder_ = {};
+    TryBindGraphLocked();
+    Wake();
+}
+
 void AudioCoreRuntime::OnAudioUnitInitialized(void* unit, void* candidateConverter,
                                                std::uint32_t sampleRate,
                                                std::uint32_t channels,
@@ -1070,6 +1111,17 @@ void AudioCoreRuntime::OnAudioUnitInitialized(void* unit, void* candidateConvert
         // Repeated initialization of the current unit is not cancellation of
         // the separately observed successor or permission to reset its PCM.
         if (!graphIdentityChanged && pendingGraphBind_.preservesCurrentGraph) return;
+    }
+    // First Play can initialize a parent from a discarded AAC probe, then
+    // initialize an unresolved child and start only that parent. Apple later
+    // registers the actual ALAC decoder without repeating Initialize or Start.
+    lateDecoder_ = {};
+    if (!candidateConverter && !advisorySourcePrecision && !sourceBitDepth && !observationId &&
+        sampleRate >= 8000 && sampleRate <= 768000 && channels == 2 && graphUnit_ && graphUnit_ != unit &&
+        graphObservationId_ && !graphStarted_ && !graphConverter_ && !graphBound_ &&
+        !pendingGraphBind_.converter && !endOfStreamDrainPending_ &&
+        !streamingProducerDrainPending_ && !seekFence_) {
+        lateDecoder_ = {graphUnit_, registry_.LatestRegistrationId()};
     }
     pendingGraphBind_ = {};
     if (pendingDeferredConverter_.load(std::memory_order_acquire) &&
@@ -1147,16 +1199,17 @@ void AudioCoreRuntime::OnAudioUnitStarted(void* unit) noexcept {
         graphStarted_ = true;
         selectionAwaitingStart_ = false;
         TryBindGraphLocked();
-    } else if ((graphBound_ || pendingGraphBind_.converter) && graphUnit_ && unit) {
+    } else if ((graphBound_ || pendingGraphBind_.converter || unit == lateDecoder_.parent) &&
+               graphUnit_ && unit) {
         // Apple starts the hardware-output parent AudioUnit (for example
         // auou/7820) after initializing the child graph AudioUnit that owns
-        // the P0 converter (7823). The child identity is already fixed by
-        // the stream-format commit and bound converter, so this first parent
-        // start is the graph-start edge for activation purposes.
+        // the P0 converter (7823). Before the first decoder is bound, only
+        // the parent recorded immediately before this child can start it.
         graphStarted_ = true;
         graphOutputUnit_ = unit;
         selectionAwaitingStart_ = false;
     }
+    if (lateDecoder_.parent) TryBindLateDecoderLocked();
     if (!userPauseIntent_) TryResumePausedSinkLocked();
     Wake();
 }
@@ -1165,6 +1218,8 @@ void AudioCoreRuntime::OnAudioUnitStopped(void* unit) noexcept {
     if (!UiEnabled()) return;
     if (nativeGraphHandoffPending_.load(std::memory_order_acquire)) return;
     ControlScope lock(*this);
+    if ((unit == lateDecoder_.parent || unit == graphUnit_) &&
+        !graphControlPending_ && !graphPaused_ && !userPauseIntent_) lateDecoder_ = {};
     if (pendingGraphBind_.preservesCurrentGraph &&
         (pendingGraphBind_.unit == unit || pendingGraphBind_.outputUnit == unit)) {
         pendingGraphBind_.started = false;
@@ -1222,6 +1277,7 @@ void AudioCoreRuntime::OnAudioUnitStopped(void* unit) noexcept {
 void AudioCoreRuntime::OnAudioUnitUninitialized(void* unit, std::uint64_t lastObservation) noexcept {
     if (!UiEnabled()) return;
     ControlScope lock(*this);
+    if (unit == lateDecoder_.parent || unit == graphUnit_) lateDecoder_ = {};
     if (pendingGraphBind_.preservesCurrentGraph && pendingGraphBind_.unit == unit &&
         unit != graphUnit_) {
         pendingGraphBind_ = {};
@@ -2353,6 +2409,7 @@ void AudioCoreRuntime::TryBindPendingGraphLocked() noexcept {
 }
 
 void AudioCoreRuntime::RetireCaptureLocked(bool keepGraph, bool keepPendingCapture) noexcept {
+    lateDecoder_ = {};
     nextEndpointRetryTick_ = 0;
     resumePrebufferPending_ = false;
     resumeProducerPending_ = false;

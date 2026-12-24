@@ -288,6 +288,7 @@ private:
         std::unique_lock<std::mutex> lock_;
     };
     void TryBindGraphLocked() noexcept;
+    void TryBindLateDecoderLocked() noexcept;
     void* ResolveAdvisoryDecoderLocked(void* unit, std::uint32_t sampleRate,
                                        std::uint32_t channels, std::uint32_t& sourceBitDepth,
                                        std::uint64_t& observationId) const noexcept;
@@ -351,6 +352,14 @@ private:
     std::atomic<bool> nativeGraphHandoffPending_{};
     void* graphUnit_{};
     void* graphOutputUnit_{};
+    // A first-play graph can start before the real lossless decoder exists.
+    // Keep its parent and the exact cookie handle only for that child lifetime.
+    struct LateDecoder final {
+        void* parent{};
+        std::uint64_t lastRegistration{};
+        void* cookieConverter{};
+        std::uint32_t cookieBits{};
+    } lateDecoder_{};
     void* graphConverter_{};
     std::uint32_t graphRate_{};
     std::uint32_t graphChannels_{};

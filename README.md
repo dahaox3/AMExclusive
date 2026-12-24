@@ -4,6 +4,8 @@
 
 # AMExclusive
 
+**0.3.8 restores player status and lossless source selection on Apple Music 1.7.3.** It also fixes a first-play failure where the timeline advanced in silence until you switched tracks. AMExclusive now remembers the output start while it waits for the matching lossless decoder. The update keeps your saved output mode and device, ASIO and WASAPI support, pause and resume behavior, and the 48 / 96 / 192 kHz source limits.
+
 **0.3.7 fixes a cause of silence after a track change or seek.** An old 24-bit hint could prevent a 16-bit track at the same sample rate from starting. AMExclusive now checks the live lossless decoder, preserves the next song while the previous one finishes and identifies the new decoder when Apple Music rebuilds playback after a seek. This release keeps ASIO, saved output choices, pause and resume behavior, and the default 96 kHz source limit.
 
 **0.3.6 remembers your output device.** The output menu restores Windows default, a specific shared or exclusive WASAPI endpoint, or your ASIO driver when Apple Music reopens. The upgrade carries over an existing ASIO selection. An unavailable WASAPI endpoint stays selected while playback temporarily uses the Windows default. Exclusive output opens when music plays.
@@ -37,10 +39,11 @@ AMExclusive (AME) is an open-source project designed specifically for Apple Musi
 ## Development and Test Environment
 
 - Windows 11 x64
-- Apple Music for Windows file version `1.6.4.90`
-- Verified package/framework build `1.1540.23042.0` x64
+- Earlier Apple Music builds include `1.6.4.90` (package `1.1540.23042.0`) and `1.7.0.155` (package `1.1792.39682.0`).
+- Apple Music `1.7.3.57` (package `1.1795.14598.0`) uses the player interfaces, lossless filter signatures and local seek identification from [upstream 1.92](https://github.com/AntiOblivionis/AMExclusive/commit/db0be1f639361dc75748d4035db5d59cbfd9c906).
+- Apple Music `1.7.3.59` (package `1.1795.15106.0`) has matching player interfaces and CoreMedia signatures. The local-file seek paths were checked statically and still need a live local-file test.
 
-This project has only been validated with the development and test versions listed above. Its behavior on other Apple Music versions is not guaranteed.
+Other Apple Music builds may change these interfaces. If CoreMedia fails the compatibility checks, AMExclusive disables the lossless filter for that session.
 
 ## Features
 

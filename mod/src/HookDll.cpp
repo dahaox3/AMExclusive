@@ -2698,11 +2698,9 @@ AppleOSStatus __cdecl HookV2AudioConverterReset(void* converter) {
             const auto value = reinterpret_cast<std::uintptr_t>(address);
             return agentBase && value >= agentBase ? value - agentBase : 0;
         };
-        localSeekReset = count >= 3 &&
-            rva(resetStack[0]) == ammod::apple_private::agent_stack::kLocalSeekResetFrame0 &&
-            rva(resetStack[1]) == ammod::apple_private::agent_stack::kLocalSeekResetFrame1 &&
-            (rva(resetStack[2]) == ammod::apple_private::agent_stack::kLocalSeekResetFrame2[0] ||
-             rva(resetStack[2]) == ammod::apple_private::agent_stack::kLocalSeekResetFrame2[1]);
+        localSeekReset = count == resetStack.size() &&
+            ammod::apple_private::agent_stack::MatchesLocalSeekReset(
+                rva(resetStack[0]), rva(resetStack[1]), rva(resetStack[2]));
     }
     const bool trackedP0 = g_nativeP0Puller.Tracks(converter);
     if (trackedP0) g_nativeP0Puller.PauseForReset(converter);

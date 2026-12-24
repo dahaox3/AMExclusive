@@ -4,6 +4,7 @@
 #include "ProcessLifetime.h"
 
 #include <windows.h>
+#include <appmodel.h>
 
 #include <MinHook.h>
 #include <algorithm>
@@ -455,21 +456,11 @@ bool ImageMatchesVerifiedBuild(HMODULE media) {
         nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
         return false;
     }
-    const std::uintptr_t imageSize = nt->OptionalHeader.SizeOfImage;
-    const auto matches = [&](std::uintptr_t rva, const auto& prologue) {
-        return rva + prologue.size() <= imageSize &&
-               std::memcmp(base + rva, prologue.data(), prologue.size()) == 0;
-    };
-    verifiedBuild = nullptr;
-    for (const auto& build : offsets::kBuilds) {
-        if (build.timestamp && build.timestamp != nt->FileHeader.TimeDateStamp) continue;
-        if (build.imageSize && build.imageSize != imageSize) continue;
-        if (matches(build.simpleApplyRva, offsets::kSimpleApplyPrologue) &&
-            matches(build.treeApplyRva, offsets::kTreeApplyPrologue)) {
-            verifiedBuild = &build;
-            break;
-        }
-    }
+    wchar_t package[PACKAGE_FULL_NAME_MAX_LENGTH + 1]{};
+    UINT32 length = static_cast<UINT32>(std::size(package));
+    if (GetCurrentPackageFullName(&length, package) != ERROR_SUCCESS) package[0] = 0;
+    verifiedBuild = offsets::FindBuild({base, nt->OptionalHeader.SizeOfImage},
+                                       nt->FileHeader.TimeDateStamp, package);
     const bool ok = verifiedBuild != nullptr;
     if (ok && writeLog) writeLog(L"CoreMedia quality ABI verified for package " +
                                  std::wstring(verifiedBuild->packageVersion));

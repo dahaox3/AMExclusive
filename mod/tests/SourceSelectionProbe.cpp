@@ -38,7 +38,8 @@ extern "C" __declspec(dllexport) int SelectAppleSources(void* input,unsigned lim
     const auto* nt=reinterpret_cast<const IMAGE_NT_HEADERS64*>(base+dos->e_lfanew);
     verifiedBuild=nullptr;
     for(const auto& build:ammod::apple_private::core_media_filter::kBuilds)
-        if(build.timestamp && build.timestamp==nt->FileHeader.TimeDateStamp &&
+        if(std::wstring_view(build.packageVersion)==L"1.1792.39682.0" &&
+           build.timestamp==nt->FileHeader.TimeDateStamp &&
            build.imageSize==nt->OptionalHeader.SizeOfImage) verifiedBuild=&build;
     if(!verifiedBuild) return -4; // Explicit replay fixture only supports the verified 1.1792 image.
     mediaBase=reinterpret_cast<std::uintptr_t>(media); writeLog=ProbeLog;

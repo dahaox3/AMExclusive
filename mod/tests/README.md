@@ -6,9 +6,20 @@
 
 For a physical Windows ASIO driver, `am_exclusive_asio_tests.exe --inspect <CLSID>` reports its current clock and timing. With the device idle, `am_exclusive_asio_tests.exe --silence <CLSID> <sample-rate>` opens, submits silence, drains, releases and reacquires it twice. This can change the hardware clock. Record the initial rate and restore it after the test.
 
-## WASAPI drain hardware regression probe
-
 ## Fork regression checks
+
+0.3.8 adds `apple_compatibility`. Test players exercise the three supported
+interface generations, newest-first selection and rejection of unknown
+interfaces. Synthetic CoreMedia images check both signatures, the package
+and image guards, and truncated input. Local seek tests require all three
+frames to match the same fingerprint. They do not exercise a live local file.
+
+`playback_lifecycle` replays first Play with the timing order observed on
+Apple Music 1.7.3. The parent starts before the ALAC decoder is registered,
+and the child receives no second initialization. The test verifies the first
+stereo samples at 44.1 kHz (16 and 24 bit) and 48 kHz (24 bit). It also
+covers pause, cancellation, unrelated starts, ambiguous decoders and handle
+reuse. No test starts Apple Music or controls a physical device.
 
 0.3.7 extends `playback_lifecycle` with five 44.1 kHz initializations reconstructed
 from playback logs. A cached 24-bit hint competes with four 16-bit decoders and
