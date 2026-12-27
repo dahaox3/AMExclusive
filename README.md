@@ -8,7 +8,9 @@
 
 # AMExclusive
 
-**Development branch · [upstream 1.93](https://github.com/AntiOblivionis/AMExclusive/releases/tag/1.93).** AudioQueue now identifies the active decoder and supplies the exact leading and trailing trims for gapless playback. WASAPI exclusive follows the device clock. ASIO retains latency-aware pacing and shared-output recovery. Both paths retain queued music when paused. Local PCM distinguishes seeks from end of track using decoder events. The source limits remain 48, 96 and 192 kHz.
+**0.3.11 integrates [upstream 1.93](https://github.com/AntiOblivionis/AMExclusive/releases/tag/1.93).** AudioQueue now identifies the active decoder and supplies the exact leading and trailing trims for gapless playback. WASAPI exclusive follows the device clock. ASIO retains latency-aware pacing and shared-output recovery. Both paths retain queued music when paused. Local PCM distinguishes seeks from end of track using decoder events. The source limits remain 48, 96 and 192 kHz.
+
+AMExclusive reads playback interfaces from the installed Apple Music WinMD metadata and tests the behavior of CoreMedia exports before enabling lossless selection. Upgrading preserves the selected device, output mode and conversion settings. ASIO clock correction changes when the player supplies audio and leaves PCM sample values intact.
 
 **0.3.10 keeps the playback clock aligned with audio.** Large decoder bursts at the start of a track could leave the player clock behind the music. AMExclusive now compares consumed software frames with output progress, accounts for ASIO latency and keeps timer delays from accumulating. Clock correction leaves PCM values, source selection and the device sample rate alone. Apple Music's lyric timestamps and Windows media updates can still vary.
 
