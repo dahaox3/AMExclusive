@@ -6,6 +6,9 @@
 /scripts/
 /mod/tests/*
 !/mod/tests/AppleCompatibilityTests.cpp
+!/mod/tests/PlaybackMetadata.Tests.ps1
+!/mod/tests/LosslessFilterTests.cpp
+!/mod/tests/AudioQueueTimelineTests.cpp
 !/mod/tests/OutputSelectionTests.cpp
 !/mod/tests/InstallerOutputSelection.Tests.ps1
 !/mod/tests/WasapiDrainProbe.cpp

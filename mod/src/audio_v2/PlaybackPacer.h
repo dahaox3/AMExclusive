@@ -22,6 +22,11 @@ struct PlaybackPacer final {
         return Time(submitted > latency ? submitted - latency : 0, rate) - native;
     }
 
+    // 9 requests a 9.6 ms WASAPI refill quantum. ASIO uses its own pacing.
+    static constexpr std::uint32_t WasapiPeriodMs(std::int64_t queued, bool draining) noexcept {
+        return !draining && queued < 450 * ms ? 9u : 10u;
+    }
+
     static constexpr std::uint32_t PeriodMs(std::int64_t lead, std::int64_t queued,
                                             bool pressure, bool draining,
                                             std::int64_t devicePeriod) noexcept {
@@ -43,7 +48,10 @@ struct PlaybackPacer final {
 class PumpDeadline final {
 public:
     std::int64_t Wait100ns(std::int64_t now, std::uint32_t periodMs) noexcept {
-        const auto period = std::clamp(periodMs, 8u, 12u) * PlaybackPacer::ms;
+        return WaitForPeriod(now, std::clamp(periodMs, 8u, 12u) * PlaybackPacer::ms);
+    }
+
+    std::int64_t WaitForPeriod(std::int64_t now, std::int64_t period) noexcept {
         if (!next_ || now >= next_ + period) next_ = now;
         next_ += period;
         return (std::max)(PlaybackPacer::ms, next_ - now);

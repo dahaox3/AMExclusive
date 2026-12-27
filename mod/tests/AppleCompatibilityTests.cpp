@@ -1,109 +1,104 @@
-#include <windows.h>
+// Synthetic COM getter tests never activate Apple Music. Pass a WinMD directory
+// explicitly to exercise the real metadata reader in an isolated process.
+#include "WinRtPlaybackGetter.h"
+#include <roapi.h>
 #include <wrl.h>
-#undef GetCurrentTime
-#include "ApplePlayback.h"
-#include "ApplePrivateOffsets.h"
-
-#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
-#include <vector>
+#include <cwchar>
+#include <initializer_list>
 
 namespace {
-using namespace ammod::apple_private;
-namespace player = ammod::apple_private::playback;
-namespace wrl = Microsoft::WRL;
-
-void Check(bool result, const char* label) {
-    if (!result) {
+void Check(bool condition, const char* label) {
+    if (!condition) {
         std::fprintf(stderr, "FAIL: %s\n", label);
         std::exit(1);
     }
 }
 
-// A real QueryInterface call exercises probe order and both player getters.
-// No activation factory or running Apple Music process is needed.
-template<class... Interfaces>
-class TestPlayer final : public wrl::RuntimeClass<wrl::RuntimeClassFlags<wrl::WinRt>, Interfaces...> {
-    using RuntimeClassT = wrl::RuntimeClass<wrl::RuntimeClassFlags<wrl::WinRt>, Interfaces...>;
-    InspectableClass(L"Tests.Player", BaseTrust);
-public:
-    HRESULT STDMETHODCALLTYPE get_NowPlayingItem(void** value) noexcept override {
-        *value = nullptr;
-        ++items;
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE get_PlayerState(void** value) noexcept override {
-        *value = nullptr;
-        ++states;
-        return S_OK;
-    }
-    int items{}, states{};
+struct __declspec(uuid("EA95D760-FA15-46E5-AEE5-FD1B09FD6564")) TestInterface : IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE NotUsed() = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_QueueId(UINT64*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Playing(unsigned char*) = 0;
 };
 
-template<class... Interfaces>
-void CheckPlayer(player::PlayerAbi expected) {
-    auto fake = wrl::Make<TestPlayer<Interfaces...>>();
-    wrl::ComPtr<::IInspectable> object;
-    winrt::check_hresult(fake.As(&object));
-    const player::Player current{object.Detach(), winrt::take_ownership_from_abi};
-    Check(player::DetectPlayerAbi(current) == expected, "player generation");
-    Check(!current.NowPlayingItem() && !current.PlayerState() &&
-          fake->items == 1 && fake->states == 1, "player getter dispatch");
+class TestPlayer final : public Microsoft::WRL::RuntimeClass<
+    Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::WinRt>, TestInterface> {
+    InspectableClass(L"Tests.Player", BaseTrust);
+public:
+    HRESULT STDMETHODCALLTYPE NotUsed() override { return E_UNEXPECTED; }
+    HRESULT STDMETHODCALLTYPE get_QueueId(UINT64* result) override {
+        *result = 0x100000017ull;
+        ++calls;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_Playing(unsigned char* result) override {
+        *result = 1;
+        ++calls;
+        return S_OK;
+    }
+    int calls{};
+};
+
+void CheckDispatch() {
+    using ammod::playback::InvokeGetter;
+    auto player = Microsoft::WRL::Make<TestPlayer>();
+    Check(player.Get() != nullptr, "create test player");
+    AmWinRtMethodBinding binding{__uuidof(TestInterface), 7u, true};
+    UINT64 id{};
+    Check(InvokeGetter(player.Get(), binding, &id) == S_OK && id == 0x100000017ull,
+          "dispatch a resolved 64-bit getter");
+    binding.vtableSlot = 8;
+    unsigned char playing{};
+    Check(InvokeGetter(player.Get(), binding, &playing) == S_OK && playing == 1,
+          "dispatch a resolved Boolean getter");
+    binding.valid = false;
+    Check(InvokeGetter(player.Get(), binding, &playing) == E_NOINTERFACE, "unresolved binding");
+    binding.valid = true;
+    binding.vtableSlot = 5;
+    Check(InvokeGetter(player.Get(), binding, &playing) == E_NOINTERFACE, "reject IInspectable slots");
+    binding.vtableSlot = 8;
+    binding.iid = GUID_NULL;
+    Check(InvokeGetter(player.Get(), binding, &playing) == E_NOINTERFACE &&
+          player->calls == 2, "unknown interface never calls a getter");
 }
 
-void CheckQualityImages() {
-    using namespace core_media_filter;
-    const auto populate = [](std::vector<std::uint8_t>& image, unsigned simple, unsigned tree) {
-        std::copy(kSimpleApplyPrologue.begin(), kSimpleApplyPrologue.end(), image.begin() + simple);
-        std::copy(kTreeApplyPrologue.begin(), kTreeApplyPrologue.end(), image.begin() + tree);
-    };
-    constexpr auto package57 = L"AppleInc.AppleMusicWin_1.1795.14598.0_x64__nzyj5cx40ttqa";
-    constexpr auto package59 = L"AppleInc.AppleMusicWin_1.1795.15106.0_x64__nzyj5cx40ttqa";
-    std::vector<std::uint8_t> image(0x016B9000);
-    populate(image, 0x007DC6D0, 0x007F4D90);
-    const auto* build = FindBuild(image, 0x6AF259D1, package59);
-    Check(build && std::wstring_view(build->packageVersion) == L"1.1795.15106.0",
-          "1.7.3.59 requires both signatures and the matching image headers");
-    Check(FindBuild(image, 0, package57), "upstream 1.7.3.57 signatures and exact package");
-    Check(!FindBuild(image, 0, package59) && !FindBuild(image, 0, {}),
-          "another package cannot use the 1.7.3.57 fallback");
-    Check(!FindBuild(std::span(image).first(image.size() - 1), 0x6AF259D1, package59),
-          "wrong image size");
-    Check(!FindBuild(std::span(image).first(0x007F4D9F), 0, package57),
-          "truncated second signature");
-    for (auto index : {0x007DC6D0u, 0x007F4D9Fu}) {
-        image[index] ^= 1;
-        Check(!FindBuild(image, 0x6AF259D1, package59) && !FindBuild(image, 0, package57),
-              "mismatch of either signature disables the quality filter");
-        image[index] ^= 1;
+void CheckBindings(const wchar_t* directory, bool expected, bool fixture) {
+    AmWinRtPlaybackBindings b{};
+    b.playerCurrent.valid = true;
+    Check(AmResolveWinRtPlaybackBindings(directory, &b) == expected,
+          "metadata resolution result");
+    for (const auto& method : {b.playerCurrent, b.playerState, b.nowPlayingItem,
+                               b.isPlaying, b.isPaused, b.playQueueItemId}) {
+        Check(expected ? method.valid && method.vtableSlot >= 6 && method.iid != GUID_NULL
+                       : !method.valid && method.vtableSlot == 0 && method.iid == GUID_NULL,
+              "bindings must be complete or cleared");
     }
-    image.resize(0x016B7000);
-    populate(image, 0x007DC3A0, 0x007F4A60);
-    Check(FindBuild(image, 0x6AC9C301, {}) && !FindBuild(image, 0, {}), "1.7.0 image guards");
-    populate(image, 0x006CA8E0, 0x006E2F10);
-    Check(FindBuild(image, 0, {}), "legacy image");
+    if (expected) {
+        std::printf("WinMD getter slots: %u %u %u %u %u %u\n",
+                    b.playerCurrent.vtableSlot, b.playerState.vtableSlot,
+                    b.nowPlayingItem.vtableSlot, b.isPlaying.vtableSlot,
+                    b.isPaused.vtableSlot, b.playQueueItemId.vtableSlot);
+        if (fixture) {
+            Check(b.playerCurrent.vtableSlot == 7 && b.playerState.vtableSlot == 8 &&
+                  b.nowPlayingItem.vtableSlot == 6 && b.isPlaying.vtableSlot == 7 &&
+                  b.isPaused.vtableSlot == 6 && b.playQueueItemId.vtableSlot == 6 &&
+                  b.playerState.iid.Data1 == 0xA0123002, "fixture IID and reordered getters");
+        }
+    }
 }
 } // namespace
 
-int main() {
-    winrt::init_apartment();
-    using namespace player::abi;
-    CheckPlayer<IPlayer>(player::PlayerAbi::Legacy);
-    CheckPlayer<IPlayerV170>(player::PlayerAbi::Modern);
-    CheckPlayer<IPlayerV173>(player::PlayerAbi::Modern173);
-    CheckPlayer<IPlayer, IPlayerV170, IPlayerV173>(player::PlayerAbi::Modern173);
-    Check(player::DetectPlayerAbi(winrt::box_value(1)) == player::PlayerAbi::Unknown,
-          "unsupported player");
-    CheckQualityImages();
-    using agent_stack::MatchesLocalSeekReset;
-    Check(MatchesLocalSeekReset(0x43713A, 0x86C0E3, 0xB66F81) &&
-          MatchesLocalSeekReset(0x43713A, 0x86C0E3, 0xB67044), "both 1.7.3 local seek paths");
-    Check(MatchesLocalSeekReset(0x40B9FA, 0x82F6BC, 0xB1E972) &&
-          MatchesLocalSeekReset(0x435FE6, 0x8669AB, 0xB5BCA1) &&
-          MatchesLocalSeekReset(0x435FE6, 0x8669AB, 0xB5BDD8), "earlier local seek paths");
-    Check(!MatchesLocalSeekReset(0x43713A, 0x8669AB, 0xB66F81) &&
-          !MatchesLocalSeekReset(0x43713A, 0x86C0E3, 0xB66F82) &&
-          !MatchesLocalSeekReset(0, 0, 0), "mixed or unknown reset frames");
-    std::puts("Apple player, quality filter and local seek compatibility passed");
+int wmain(int argc, wchar_t** argv) {
+    Check(SUCCEEDED(RoInitialize(RO_INIT_MULTITHREADED)), "RoInitialize");
+    CheckDispatch();
+    Check(!AmResolveWinRtPlaybackBindings(nullptr, nullptr), "reject null output");
+    CheckBindings(L".\\AMExclusiveTests-NonexistentMetadata", false, false);
+    if (argc > 1) {
+        const bool bad = argc > 2 && std::wcscmp(argv[2], L"--invalid") == 0;
+        const bool fixture = argc > 2 && std::wcscmp(argv[2], L"--fixture") == 0;
+        CheckBindings(argv[1], !bad, fixture);
+    }
+    RoUninitialize();
+    std::puts("Playback getter dispatch and metadata validation passed");
 }

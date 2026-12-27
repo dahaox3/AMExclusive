@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 #include "SoftwareRenderBuffer.h"
+#include "WasapiClockSnapshot.h"
 #include "../ProcessLifetime.h"
 
 namespace ammod::audio_v2 {
@@ -55,6 +56,7 @@ struct NativeAudioCallbacks final {
     void (*onService)(void* context, void* client, REFIID serviceIid,
                       HRESULT result) noexcept{};
     std::uint32_t (*pumpPeriodMs)(void* context, void* client, std::int64_t advanced100ns) noexcept{};
+    const WasapiClockFeed* (*clockFeed)(void* context) noexcept{};
 };
 
 class NativeRenderGateProxy;

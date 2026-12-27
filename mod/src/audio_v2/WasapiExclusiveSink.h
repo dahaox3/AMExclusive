@@ -60,6 +60,7 @@ private:
     bool FramesToClockTicks(std::uint64_t frames, std::uint64_t& ticks) const noexcept;
     void NoteClientStarted() noexcept;
     void ResetClockTimeline() noexcept;
+    void PublishClockSnapshot(bool running, bool paused, bool opening) noexcept;
     void StopInternal(bool preserveBuffer) noexcept;
     void RecordError(HRESULT error) noexcept;
     void NotifyLifecycle(WasapiSinkLifecycleEvent event, HRESULT result) noexcept;
@@ -86,6 +87,11 @@ private:
     // Keep this ledger across Pause; reset it only with the actual client Reset.
     std::uint64_t clockSubmittedFrames_{};
     std::uint64_t clockGapTicks_{};
+    std::uint32_t streamLatencyFrames_{};
+    std::uint64_t streamId_{};
+    std::int64_t clockStartQpc_{};
+    std::int64_t clockPositionQpc_{};
+    std::int64_t qpcFrequency_{};
     bool clockPositionValid_{};
     // IAudioClock position is only meaningful for a started stream, and a
     // driver may reset it at IAudioClient::Start (observed: stale nonzero
@@ -124,6 +130,7 @@ private:
     std::atomic<std::uint64_t> submittedFrames_{};
     std::atomic<std::uint64_t> submittedBuffers_{};
     std::atomic<std::uint64_t> controlledSilenceFrames_{};
+    std::atomic<std::uint64_t> leadingSilenceFrames_{};
     std::atomic<std::uint64_t> sourceWaits_{};
     std::atomic<std::uint64_t> underruns_{};
     std::atomic<std::uint64_t> getBufferFailures_{};

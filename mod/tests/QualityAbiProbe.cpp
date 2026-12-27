@@ -41,8 +41,9 @@ extern "C" __declspec(dllexport) int RunQualityAbiProbe() {
     ammod::quality::SetEnabled(true);
     auto number = Export<void*(__cdecl*)(void*, int, const void*)>(cf, "CFNumberCreate");
     auto array = Export<void*(__cdecl*)(void*, const void**, std::int64_t, const void*)>(cf, "CFArrayCreate");
-    auto count = Export<std::int64_t(__cdecl*)(const void*)>(cf, "CFArrayGetCount");
+    if (!number || !array || !scope.release) return 5;
     const auto callbacks = GetProcAddress(cf, "kCFTypeArrayCallBacks");
+    if (!callbacks) return 5;
     const int alac = 0x616c6163, qlac = 0x716c6163;
     const void* codecs[]{scope.Keep(number(nullptr, 3, &alac)), scope.Keep(number(nullptr, 3, &qlac))};
     auto allowed = scope.Keep(array(nullptr, codecs, 2, callbacks));
@@ -53,22 +54,19 @@ extern "C" __declspec(dllexport) int RunQualityAbiProbe() {
     auto createTree = Export<int(__cdecl*)(void*, void**)>(media, "FigAlternateFilterTreeCreate");
     auto insert = Export<int(__cdecl*)(void*, void*, unsigned)>(media, "FigAlternateFilterTreeInsertLeaf");
     auto createFilter = Export<int(__cdecl*)(void*, void*, unsigned, void**)>(media, "FigAlternateFilterTreeCreateFilter");
+    if (!createTree || !insert || !createFilter) return 6;
     void* tree{};
     if (createTree(nullptr, &tree) != 0 || !tree) return 6;
     scope.Keep(tree);
     if (insert(tree, strict, 0x375) != 0) return 7;
-    void* name = *reinterpret_cast<void**>(GetProcAddress(media, "kFigAlternateFilterName_AllowableMediaSubtypes"));
+    auto namePtr = reinterpret_cast<void**>(GetProcAddress(media, "kFigAlternateFilterName_AllowableMediaSubtypes"));
+    if (!namePtr || !*namePtr) return 8;
+    void* name = *namePtr;
     void* filter{};
     if (createFilter(tree, name, 0, &filter) != 0 || !filter) return 8;
     scope.Keep(filter);
-    auto table = *reinterpret_cast<char**>(static_cast<char*>(filter) + 0x18);
-    auto methods = *reinterpret_cast<char**>(table + 0x10);
-    auto apply = *reinterpret_cast<int(__cdecl**)(void*, void*, void**, void*)>(methods + 0x20);
-    auto input = scope.Keep(array(nullptr, nullptr, 0, callbacks));
-    void* output{};
-    const auto result = apply(filter, input, &output, nullptr);
-    scope.Keep(output);
-    if (result != 0 || !output || count(output) != 0) return 9;
-    Log(L"strict filter construction and native tree Apply passed");
+    // Install already exercised normal, hidden-fallback and mixed trees,
+    // including cap changes. Never inspect private filter object layouts.
+    Log(L"Strict leaf and tree construction passed after the named-export self-test");
     return 0;
 }

@@ -14,11 +14,21 @@ short and full startup queues, an interrupted wake, drift in both directions,
 fractional quanta, reset and pause. The driver receives PCM from the existing
 source path. Feedback only changes when the software client is woken.
 
+`audio_queue_timeline` covers exact trim boundaries, partial and multiple
+buffers, decoder reuse, failed starts, same-generation endpoint reopen and
+concurrent clock publication. It simulates one hour each of +150 and −150 ppm
+device drift, checks the WASAPI correction bounds, and verifies ASIO keeps
+its own pacing. The local PCM tests distinguish a single Reset followed by
+Dispose from a seek with another Reset or fresh PCM. They also reject input
+that arrived across a reset. These tests use synthetic data.
+
 For live checks, compare consecutive `audio core v2 telemetry` lines from
 one active output before any pause, seek or reopen. `nativeElapsedUs` counts
 consumed software frames since opening. `outputLeadUs` is output time minus
 that elapsed time, after ASIO output latency or the estimated WASAPI buffer.
-`pumpMs` is the requested 9, 10 or 11 ms wake interval. Do not treat a
+`pumpMs` is the requested 9, 10 or 11 ms ASIO wake interval. On WASAPI,
+9 requests a 9.6 ms low-water refill. Normal 10 ms wakes follow the device
+clock within ±0.2%. Do not treat a
 paused record or a Windows integer media timestamp as a lyric cue. Check
 for dropped frames, waits, underruns and conversion flags separately.
 
@@ -92,11 +102,22 @@ reset hardware.
 
 ## Fork regression checks
 
-0.3.8 adds `apple_compatibility`. Test players exercise the three supported
-interface generations, newest-first selection and rejection of unknown
-interfaces. Synthetic CoreMedia images check both signatures, the package
-and image guards, and truncated input. Local seek tests require all three
-frames to match the same fingerprint. They do not exercise a live local file.
+`apple_compatibility` calls the production WinRT getter against a synthetic
+COM object. It verifies rejection of unknown IIDs, invalid slots and missing
+metadata. On machines with the .NET Framework C# compiler, `playback_metadata`
+builds independent ECMA-335 fixtures with reordered getters, an incorrect
+integer width, a wrong Boolean type, a missing property and a bad signature.
+For a read-only check of the installed Apple Music metadata, run
+
+```powershell
+$package = Get-AppxPackage -Name AppleInc.AppleMusicWin
+& .\mod\build\Release\am_exclusive_apple_tests.exe $package.InstallLocation
+```
+
+`lossless_filter` exercises the production pre-filter, leaf and post-filter
+callbacks using synthetic alternatives and token accessors. It checks both
+quality tiers, all three rate limits, AAC-only input, policy changes,
+per-thread evaluation and rejection of a bandwidth downgrade.
 
 `playback_lifecycle` replays first Play with the timing order observed on
 Apple Music 1.7.3. The parent starts before the ALAC decoder is registered,
@@ -143,13 +164,10 @@ disables queue navigation. It records confirmation/failure in
 0.3.0 also checks the default 96 kHz ceiling, 96/88.2 preservation, fallback
 to Apple's 48 kHz candidate, no over-limit admission, and explicit 192 kHz.
 `am_exclusive_source_selection_probe` is an explicit test DLL excluded from
-normal builds and installers. It includes the production quality-selector
-translation unit and calls its Create/ApplyTree callbacks directly on temporary
-native filters and captured Apple candidate arrays, without installing hooks
-or changing the real player selection. On package 1.1792 it returned [96000]
-for [96000,48000] at a 96000 cap, [48000] for [176400,48000], and [176400]
-for that same second list at a 192000 cap. It does not test an actual download
-or audible playback of the selected source.
+normal builds and installers. In a standalone replay host, it uses the
+named subtype filter and selection boss to identify lossless candidates,
+then applies the same rate-selection policy. It does not patch a running
+player or read private object layouts.
 
 `ctest --test-dir <build-directory> -C Release --output-on-failure` runs the
 Agent election/quality/callback tests and the PowerShell installer SID tests.
@@ -166,12 +184,12 @@ integration require separate device/application validation.
 
 `am_exclusive_quality_probe` is an explicit test DLL, excluded from normal
 builds and installer payloads. `RunQualityAbiProbe` requires an already loaded
-CoreMedia/CoreFoundation, temporarily installs its own quality hooks, constructs
-a strict ALAC filter and empty native filter tree, calls tree Apply, then
-removes its hooks and releases its objects. It rejects an already hooked simple
-factory. The probe passed inside package `1.1792.39682.0`; policy tests separately
-check highest-rate admission and downgrade rejection. This is not a streamed
-catalog/bandwidth or audible bit-perfect acceptance test.
+CoreMedia/CoreFoundation in an isolated test process. It temporarily
+installs the quality hooks, runs the behavioral self-test, constructs a
+strict ALAC leaf and tree through named exports and removes the hooks.
+The self-test covers normal and fallback branches, AAC-only input and
+switching among 48, 96 and 192 kHz caps. The probe rejects a previously
+hooked factory. These checks do not verify streaming or audible output.
 
 ## Existing drain probe
 

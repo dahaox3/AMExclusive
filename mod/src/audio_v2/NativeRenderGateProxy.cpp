@@ -894,26 +894,28 @@ DWORD WINAPI NativeAudioClientProxy::PumpThreadThunk(void* context) noexcept {
     if (mmcss) (void)AvSetMmThreadPriority(mmcss, AVRT_PRIORITY_CRITICAL);
 
     const HANDLE timer = self->pumpTimer_;
-
+    LARGE_INTEGER qpcFreqLi{};
+    QueryPerformanceFrequency(&qpcFreqLi);
+    const std::int64_t qpcFreq = qpcFreqLi.QuadPart > 0 ? qpcFreqLi.QuadPart : 10'000'000;
     const HANDLE waitHandles[] = {stop, timer};
     PumpDeadline deadline;
-    LARGE_INTEGER frequency{};
-    QueryPerformanceFrequency(&frequency);
+    WasapiPumpClock pacer;
     std::int64_t advanced{};
     for (;;) {
         const auto requestedMs = self->callbacks_.pumpPeriodMs
             ? self->callbacks_.pumpPeriodMs(self->callbacks_.context, self, advanced)
             : 10u;
+        const auto* feed = self->callbacks_.clockFeed
+            ? self->callbacks_.clockFeed(self->callbacks_.context) : nullptr;
         LARGE_INTEGER now{};
         QueryPerformanceCounter(&now);
+        const auto quantum = pacer.Period100ns(feed, now.QuadPart, requestedMs);
         LARGE_INTEGER dueTime{};
-        dueTime.QuadPart = -deadline.Wait100ns(
-            PlaybackPacer::Time(now.QuadPart, static_cast<std::uint32_t>(frequency.QuadPart)), requestedMs);
+        dueTime.QuadPart = -deadline.WaitForPeriod(
+            PlaybackPacer::Time(now.QuadPart, static_cast<std::uint32_t>(qpcFreq)), quantum);
         if (!SetWaitableTimer(timer, &dueTime, 0, nullptr, nullptr, FALSE)) break;
-
         const DWORD waitResult = WaitForMultipleObjects(
             ARRAYSIZE(waitHandles), waitHandles, FALSE, INFINITE);
-        if (waitResult == WAIT_OBJECT_0) break;
         if (waitResult != WAIT_OBJECT_0 + 1) break;
         advanced = self->softwareBuffer_->Tick();
         const auto eventHandle = self->pumpEvent_.load(std::memory_order_acquire);

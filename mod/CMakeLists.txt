@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(AMExclusive VERSION 0.3.10 LANGUAGES CXX RC)
+project(AMExclusive VERSION 0.3.10 LANGUAGES C CXX RC)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "AMExclusive supports Windows x64 only")
@@ -70,7 +70,7 @@ target_compile_definitions(am_exclusive_hook PRIVATE UNICODE _UNICODE WIN32_LEAN
 target_link_libraries(am_exclusive_hook PRIVATE minhook ole32 uuid advapi32 avrt)
 set_target_properties(am_exclusive_hook PROPERTIES OUTPUT_NAME "am-exclusive-hook")
 
-add_library(am_exclusive_ui SHARED src/UiAdapter.cpp src/IpcTransport.cpp)
+add_library(am_exclusive_ui SHARED src/UiAdapter.cpp src/IpcTransport.cpp src/WinRtMetadataResolver.c)
 add_dependencies(am_exclusive_ui generate_winui_projection)
 target_include_directories(am_exclusive_ui PRIVATE src "${WINRT_GENERATED_DIR}")
 target_compile_definitions(am_exclusive_ui PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -94,7 +94,9 @@ add_custom_command(TARGET am_exclusive_broker POST_BUILD
 
 if(MSVC)
   target_compile_options(am_exclusive_hook PRIVATE /W4 /permissive- /EHsc /guard:cf /wd4324)
-  target_compile_options(am_exclusive_ui PRIVATE /W4 /permissive- /EHsc /guard:cf /utf-8)
+  target_compile_options(am_exclusive_ui PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:/W4 /permissive- /EHsc /guard:cf /utf-8>
+    $<$<COMPILE_LANGUAGE:C>:/W4 /guard:cf /utf-8>)
   target_compile_options(am_exclusive_media_control PRIVATE /W4 /permissive- /EHsc /guard:cf)
   target_compile_options(am_exclusive_broker PRIVATE /W4 /permissive- /EHsc /guard:cf /utf-8)
   target_link_options(am_exclusive_hook PRIVATE /guard:cf)
@@ -183,12 +185,26 @@ include("${CMAKE_CURRENT_LIST_DIR}/src/output_device/CMakeLists.txt" OPTIONAL)
 
 include(CTest)
 if(BUILD_TESTING)
-  add_executable(am_exclusive_apple_tests tests/AppleCompatibilityTests.cpp)
+  add_executable(am_exclusive_apple_tests tests/AppleCompatibilityTests.cpp src/WinRtMetadataResolver.c)
   add_dependencies(am_exclusive_apple_tests generate_winui_projection)
   target_include_directories(am_exclusive_apple_tests PRIVATE src "${WINRT_GENERATED_DIR}")
   target_compile_definitions(am_exclusive_apple_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_link_libraries(am_exclusive_apple_tests PRIVATE ole32 runtimeobject windowsapp)
   add_test(NAME apple_compatibility COMMAND am_exclusive_apple_tests)
+  # The SDK-only CI image has no Apple package. Build an independent
+  # metadata fixture when Windows' .NET Framework compiler is available.
+  set(TEST_CSC "$ENV{WINDIR}/Microsoft.NET/Framework64/v4.0.30319/csc.exe")
+  if(EXISTS "${TEST_CSC}")
+    add_test(NAME playback_metadata COMMAND "${POWERSHELL_EXECUTABLE}"
+      -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/PlaybackMetadata.Tests.ps1"
+      -Reader "$<TARGET_FILE:am_exclusive_apple_tests>"
+      -Directory "${CMAKE_CURRENT_BINARY_DIR}/test-winmd" -Compiler "${TEST_CSC}")
+  endif()
+  add_executable(am_exclusive_filter_tests tests/LosslessFilterTests.cpp)
+  target_include_directories(am_exclusive_filter_tests PRIVATE src)
+  target_compile_definitions(am_exclusive_filter_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_link_libraries(am_exclusive_filter_tests PRIVATE minhook)
+  add_test(NAME lossless_filter COMMAND am_exclusive_filter_tests)
   add_executable(am_exclusive_output_selection_tests tests/OutputSelectionTests.cpp)
   target_include_directories(am_exclusive_output_selection_tests PRIVATE src)
   target_compile_definitions(am_exclusive_output_selection_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -217,6 +233,10 @@ if(BUILD_TESTING)
   target_include_directories(am_exclusive_pacer_tests PRIVATE src)
   target_compile_definitions(am_exclusive_pacer_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   add_test(NAME playback_clock COMMAND am_exclusive_pacer_tests)
+  add_executable(am_exclusive_timeline_tests tests/AudioQueueTimelineTests.cpp)
+  target_include_directories(am_exclusive_timeline_tests PRIVATE src)
+  target_compile_definitions(am_exclusive_timeline_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+  add_test(NAME audio_queue_timeline COMMAND am_exclusive_timeline_tests)
   add_executable(am_exclusive_handoff_tests tests/SharedHandoffTests.cpp)
   target_include_directories(am_exclusive_handoff_tests PRIVATE src)
   target_compile_definitions(am_exclusive_handoff_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -235,7 +255,6 @@ if(BUILD_TESTING)
   add_library(am_exclusive_source_selection_probe SHARED EXCLUDE_FROM_ALL tests/SourceSelectionProbe.cpp)
   target_include_directories(am_exclusive_source_selection_probe PRIVATE src)
   target_compile_definitions(am_exclusive_source_selection_probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-  target_link_libraries(am_exclusive_source_selection_probe PRIVATE minhook)
   add_executable(am_exclusive_endpoint_lease_probe EXCLUDE_FROM_ALL
     src/SharedRenderRecovery.cpp
     tests/EndpointLeaseProbe.cpp src/audio_v2/AudioCoreCoordinator.cpp

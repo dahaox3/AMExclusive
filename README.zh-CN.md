@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="assets/ame-logo.svg" alt="AME." width="480">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/ame-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/ame-logo.svg">
+    <img src="assets/ame-logo.svg" alt="AME." width="480">
+  </picture>
 </p>
 
 # AMExclusive
@@ -13,6 +17,8 @@
 ## 描述
 
 ### 本 Fork 的改动
+
+**开发分支已同步[上游 1.93](https://github.com/AntiOblivionis/AMExclusive/releases/tag/1.93)。** 无缝切歌时通过 AudioQueue 确认当前解码器，按队列记录裁去首尾填充帧。WASAPI 独占跟踪设备时钟，ASIO 继续按驱动延迟校准并在释放后检查共享声音。两种模式暂停时都保留待播队列。本地 PCM 文件根据解码器事件区分拖动和自然曲尾。音源上限仍可选 48、96、192 kHz。
 
 **0.3.10 修正开播时声音领先歌词的问题。** 解码器一次预读大量音频时，旧版会为减少积压而放慢播放器时钟。新版根据软件实际消费的帧数和设备输出进度校准时钟，计入 ASIO 输出延迟，并减少定时误差累积。校准不会改写 PCM 样本、音源选择或设备采样率。歌词时间戳和 Apple Music 上报的进度仍受播放器自身影响。
 
@@ -65,23 +71,19 @@
 - 独占模式只在播放时占用设备。暂停后排空已经提交的短硬件缓冲并释放设备，浏览器和其他播放器可以正常使用；恢复播放时重新打开所选设备，保留音乐队列和转换器状态。
 - 其他程序仍独占设备时显示等待并自动重试，恢复时不再依赖新的解码块，避免已缓存队列满时卡住。暂停后更改输出设备，恢复播放也会重新查询所选/默认设备。
 - 多个播放后台进程同时存活时，按系统验证的进程创建时间选定所有者，较旧进程保持待命连接，不再互相断线、重连争抢。
-- 新增 Apple Music 包 `1.1792.39682.0` 的 CoreMedia 最高无损锁定适配；保留原有版本及函数指纹检查，未知二进制仍不应用私有地址 Hook。
+- CoreMedia 最高无损锁定改用命名导出和行为自检，保留当前选择的采样率上限。
 - 修复安装验证依赖账户显示名称反查 SID 的问题，直接验证任务 XML 中的 SID，避免计算机名与账户名重名或名称解析失败。
 
-构建与回归测试说明见 [mod/tests/README.md](mod/tests/README.md)。新版本适配不代表全部 Apple Music 私有 ABI 或所有设备已经验证；切换到不能承载当前转换器格式的设备时，需要重新打开歌曲建立新音频链路。
+构建与回归测试说明见 [mod/tests/README.md](mod/tests/README.md)。切换到不能承载当前转换器格式的设备时，需要重新打开歌曲建立新音频链路。
 
 AMExclusive（AME）是一个专为 Windows 版 Apple Music 设计的开源项目，旨在为 Apple Music 提供 WASAPI 独占音频输出以及强制最高音频规格输出的能力，并以此将 Apple Music 优化为一款在受支持硬件与配置下可实现 bit-perfect 输出的“专业”Hi-Fi 音乐播放器。
 
 ## 开发与测试环境
 
 - Windows 11 x64
-- 保留 Apple Music `1.6.4.90`（包 `1.1540.23042.0`）和 `1.7.0.155`（包 `1.1792.39682.0`）的兼容逻辑。
-- Apple Music `1.7.3.57`（包 `1.1795.14598.0`）采用[上游 1.92](https://github.com/AntiOblivionis/AMExclusive/commit/db0be1f639361dc75748d4035db5d59cbfd9c906) 的播放接口、无损选源特征和本地文件拖动识别逻辑。
-- Apple Music `1.7.3.59`（包 `1.1795.15106.0`）已核对播放接口和 CoreMedia 特征。本地文件拖动路径已静态核对，仍需实际播放本地文件验证。
+- 本次使用 Apple Music `1.7.3.59`（x64 包 `1.1795.15106.0`）核验播放元数据与无损过滤器。历史版本还验证过 `1.6.4.90`、`1.7.0.155` 和 `1.7.3.57`。
 
-本 Fork 另外核对了包 `1.1792.39682.0` x64 的 CoreMedia 过滤器布局，完成严格过滤器构造与原生过滤树调用测试。
-
-Apple Music 更新后可能改变这些接口。若 CoreMedia 未通过兼容性检查，程序会在本次运行中停用无损选源筛选。
+播放状态读取会从已安装的 WinMD 解析接口，并核验 6 个属性的签名。无损选源通过 CoreMedia 的命名导出构建过滤器，在启用前用模拟候选音源做行为自检。如果 Apple Music 更新改变了接口或过滤行为，对应功能会停用。未来版本仍需复测。
 
 ## 特性
 

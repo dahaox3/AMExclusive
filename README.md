@@ -1,8 +1,14 @@
 <p align="center">
-  <img src="assets/ame-logo.svg" alt="AME." width="480">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/ame-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/ame-logo.svg">
+    <img src="assets/ame-logo.svg" alt="AME." width="480">
+  </picture>
 </p>
 
 # AMExclusive
+
+**Development branch · [upstream 1.93](https://github.com/AntiOblivionis/AMExclusive/releases/tag/1.93).** AudioQueue now identifies the active decoder and supplies the exact leading and trailing trims for gapless playback. WASAPI exclusive follows the device clock. ASIO retains latency-aware pacing and shared-output recovery. Both paths retain queued music when paused. Local PCM distinguishes seeks from end of track using decoder events. The source limits remain 48, 96 and 192 kHz.
 
 **0.3.10 keeps the playback clock aligned with audio.** Large decoder bursts at the start of a track could leave the player clock behind the music. AMExclusive now compares consumed software frames with output progress, accounts for ASIO latency and keeps timer delays from accumulating. Clock correction leaves PCM values, source selection and the device sample rate alone. Apple Music's lyric timestamps and Windows media updates can still vary.
 
@@ -30,7 +36,7 @@ Row Play, double-click and a queue-item change after a single click identify man
 
 **0.3.0 — Apple lossless source sample-rate limit.** The output-device flyout now offers 48 / 96 / 192 kHz source limits, defaulting to 96 kHz. Keep Apple's native setting on Hi-Res Lossless. On reopening a song, select the highest existing Apple ALAC/QLAC version within the limit: 96+48 selects 96; 176.4/192+48 selects 48; 88.2 is preferred over 48 when available. This selects a source before decoding and does not resample audio locally. The setting persists across upgrades. Since 0.3.1, changed source/output/buffer/conversion settings automatically request a current-track reopen after application; a paused song waits for user resume. AAC-only titles retain native behavior; over-limit lossless sources are rejected when no compliant lossless version exists. See [Chinese instructions](README.zh-CN.md) and [validation](mod/tests/README.md).
 
-This fork merges [lucap9056's output device selector](https://github.com/lucap9056/AMExclusive/tree/output-device-selector). Pausing drains the short committed device buffer and releases exclusive ownership; resuming reacquires the selected/default endpoint while retaining queued music. A busy device is reported and retried automatically. Agent ownership is stable across reconnects, CoreMedia quality locking supports package `1.1792.39682.0` with verified fingerprints, and installer identity checks use the persisted task XML SID instead of resolving display names. See [regression tests](mod/tests/README.md) for validation and limits.
+This fork merges [lucap9056's output device selector](https://github.com/lucap9056/AMExclusive/tree/output-device-selector). Pausing drains the short committed device buffer and releases exclusive ownership; resuming reacquires the selected/default endpoint while retaining queued music. A busy device is reported and retried automatically. Agent ownership is stable across reconnects, CoreMedia quality locking verifies the filter behavior at runtime, and installer identity checks use the persisted task XML SID instead of resolving display names. See [regression tests](mod/tests/README.md) for validation and limits.
 
 ### Make Apple Music on Windows a “Pro” Hi-Fi Player
 
@@ -45,11 +51,9 @@ AMExclusive (AME) is an open-source project designed specifically for Apple Musi
 ## Development and Test Environment
 
 - Windows 11 x64
-- Earlier Apple Music builds include `1.6.4.90` (package `1.1540.23042.0`) and `1.7.0.155` (package `1.1792.39682.0`).
-- Apple Music `1.7.3.57` (package `1.1795.14598.0`) uses the player interfaces, lossless filter signatures and local seek identification from [upstream 1.92](https://github.com/AntiOblivionis/AMExclusive/commit/db0be1f639361dc75748d4035db5d59cbfd9c906).
-- Apple Music `1.7.3.59` (package `1.1795.15106.0`) has matching player interfaces and CoreMedia signatures. The local-file seek paths were checked statically and still need a live local-file test.
+- Apple Music 1.7.3.59 (x64 package `1.1795.15106.0`) for the metadata and filter checks. Earlier releases were tested with `1.6.4.90`, `1.7.0.155` and `1.7.3.57`.
 
-Other Apple Music builds may change these interfaces. If CoreMedia fails the compatibility checks, AMExclusive disables the lossless filter for that session.
+Playback observation resolves the installed WinMD interfaces and verifies the signatures of six getters. Lossless selection uses named CoreMedia exports and checks their behavior on synthetic alternatives before enabling the filter. If the required contracts change, the affected feature stays disabled. The checks do not establish compatibility with every future Apple Music build.
 
 ## Features
 

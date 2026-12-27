@@ -747,7 +747,82 @@ struct AudioCoreRuntimeRegression {
         }
     }
 
+    static void AudioQueueHandoff() {
+        const auto aq = reinterpret_cast<void*>(0x8b00);
+        const auto other = reinterpret_cast<void*>(0x8a00);
+        const auto decoder = reinterpret_cast<void*>(0x8300);
+        const auto stale = reinterpret_cast<void*>(0x8400);
+        const auto parent = reinterpret_cast<void*>(0x8500);
+        const auto child = reinterpret_cast<void*>(0x8600);
+        {
+            AudioCoreRuntime r;
+            r.SetOutputDevice(L"asio:{00000000-0000-0000-0000-000000000001}");
+            r.SetUiEnabled(true);
+            Check(!r.ClockSync().Enabled(), "ASIO does not receive WASAPI queue timestamps");
+            r.SetOutputDevice(L"");
+            Check(r.ClockSync().Enabled(), "WASAPI queue timing follows selected output");
+            r.SetUiEnabled(false);
+            Check(!r.ClockSync().Enabled(), "shared mode leaves AudioQueue clocks alone");
+        }
+        {
+            AudioCoreRuntime r;
+            r.SetUiEnabled(true);
+            r.OnAudioQueueCreated(aq, 48000, 0x616c6163, 4);
+            r.OnAudioQueueStarting(aq, 1);
+            {
+                AudioQueueLedger::ScopedAqContext scoped(aq);
+                r.OnAudioUnitInitialized(child, nullptr, 48000, 2, 0);
+                r.OnAudioUnitStarted(parent);
+                Register(r, decoder, 48000);
+                r.BindConverterToCurrentAq(decoder);
+            }
+            r.OnAudioQueueStarted(aq, 2);
+            Check(r.graphStarted_ && r.graphOutputUnit_ == parent && r.BoundConverter() == decoder,
+                  "owning AudioQueue retains parent Start across delayed binding");
+            r.OnAudioQueueEnqueue(aq, 1, 0, 1, 1);
+            const float samples[]{0, 0, .25f, -.25f, .5f, -.5f, 0, 0};
+            const ApplePcmFormatView format{kAppleLinearPcm, kAppleFormatFlagIsFloat, 8, 1, 8, 2, 32, 48000};
+            const ApplePcmBufferView buffer{2, sizeof(samples), samples};
+            Check(r.OnPcmOutput(decoder, format, {1, &buffer}, 4) && r.coordinator_.PendingSourceFrames() == 2,
+                  "leading and trailing trim occurs before frame accounting");
+            r.OnTransportPlaybackState(1, false, 17);
+            r.OnAudioQueuePaused(aq, 3, 10'000'000);
+            r.OnAudioQueueStarting(aq, 4);
+            r.OnAudioQueueStarted(aq, 5);
+            Check(r.userPauseIntent_ && r.coordinator_.PendingSourceFrames() == 2,
+                  "a temporary AQ start does not override a confirmed pause");
+        }
+        {
+            AudioCoreRuntime r;
+            r.SetUiEnabled(true);
+            r.OnAudioQueueCreated(other, 48000, 0x616c6163, 1);
+            r.OnAudioQueueCreated(aq, 48000, 0x616c6163, 1);
+            Register(r, decoder, 48000, 24, 2);
+            Register(r, stale, 48000, 24, 3);
+            r.QueueLedger().BindConverterToAq(other, stale);
+            r.QueueLedger().BindConverterToAq(aq, decoder);
+            r.OnAudioQueueStarting(aq, 10);
+            r.OnAudioUnitInitialized(child, nullptr, 48000, 2, 24);
+            Check(r.BoundConverter() == decoder, "starting queue outranks a newer orphan observation");
+            r.OnAudioQueueStarted(aq, 12);
+            r.OnAudioUnitInitialized(child, stale, 48000, 2, 24, 3);
+            Check(r.BoundConverter() == decoder, "older queue cannot steal a newer live graph");
+            r.OnTransportSeekBegin(7);
+            r.OnTransportSeekCommit(7);
+            Check(r.seekFence_, "committed seek awaits fresh queue");
+            const auto stray = reinterpret_cast<void*>(0x8c00);
+            r.OnAudioQueueCreated(stray, 96000, 0x616c6163, 1);
+            r.OnAudioQueueStarting(stray, 16);
+            r.OnAudioQueueStarted(stray, 18);
+            Check(r.seekFence_, "unrelated prefetch cannot end the seek quiet period");
+            r.OnAudioQueueStarting(aq, 20);
+            r.OnAudioQueueStarted(aq, 21);
+            Check(!r.seekFence_ && r.BoundConverter() == decoder, "bound queue ends committed seek immediately");
+        }
+    }
+
     static void Run() {
+        AudioQueueHandoff();
         PauseReleaseFailure();
         FirstPlayWithLateDecoder();
         CrossThreadPrecision();

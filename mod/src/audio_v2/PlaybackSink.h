@@ -7,6 +7,8 @@
 
 namespace ammod::audio_v2 {
 
+class WasapiClockFeed;
+
 // Lifecycle notifications are optional and diagnostic-only.  They are invoked
 // on the thread that performs the corresponding sink operation and carry the
 // HRESULT observed at the operation boundary.  The production hook uses them
@@ -53,6 +55,9 @@ struct WasapiSinkConfig final {
     void* lifecycleContext{};
     WasapiSinkLifecycleCallback onLifecycle{};
     AsioReleaseCallback onAsioRelease{};
+    // Only the WASAPI backend publishes a physical clock for AudioQueue.
+    WasapiClockFeed* clockFeed{};
+    std::uint64_t mediaGeneration{};
 };
 
 struct WasapiSinkStats final {
